@@ -147,7 +147,7 @@ const webDistPath = path.join(__dirname, '..', '..', 'web', 'dist');
 if (fs.existsSync(webDistPath)) {
   app.use(express.static(webDistPath));
   app.get(/^\/(?!api|uploads|ws|download).*/, (_req, res) => {
-    res.sendFile(path.join(webDistPath, 'index.html'));
+    res.sendFile('index.html', { root: webDistPath });
   });
 }
 

@@ -15,11 +15,42 @@
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }
 
+@page {
+  size: A4 portrait;
+  margin: 6mm;
+}
+
 @media print {
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
   .no-print {
     display: none !important;
   }
   body {
     background: #fff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  body.svr-poster-print .app-shell-root {
+    display: none !important;
+  }
+  body.svr-poster-print #svr-poster-overlay {
+    position: static !important;
+    inset: auto !important;
+    background: #fff !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    display: block !important;
+  }
+  body.svr-poster-print #svr-print-poster {
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    page-break-inside: avoid;
+    break-inside: avoid;
   }
 }

@@ -16,6 +16,7 @@ import { OwnerDashboardOverview } from './components/owner/OwnerDashboardOvervie
 import { OwnerUsersPanel } from './components/owner/OwnerUsersPanel';
 import { OwnerBillingPanel } from './components/owner/OwnerBillingPanel';
 import { OwnerCatalogManager } from './components/owner/OwnerCatalogManager';
+import { ShopPosterModal } from './components/owner/ShopPosterModal';
 import {
   Store,
   LayoutDashboard,
@@ -48,6 +49,20 @@ const MainShell: React.FC = () => {
   const t = useT(lang);
 
   const [activeTab, setActiveTab] = useState<string>('showcase');
+  const [isPosterRoute, setIsPosterRoute] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.location.pathname === '/poster' ||
+      new URLSearchParams(window.location.search).get('poster') === '1'
+    );
+  });
+  const [posterOpen, setPosterOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.location.pathname === '/poster' ||
+      new URLSearchParams(window.location.search).get('poster') === '1'
+    );
+  });
   const [loginOpen, setLoginOpen] = useState(false);
 
   const [settings, setSettings] = useState<ShopSettings | null>(null);
@@ -158,7 +173,9 @@ const MainShell: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
+    <>
+    {!isPosterRoute && (
+    <div className="min-h-screen flex flex-col bg-slate-50 app-shell-root">
       {/* Top App Bar */}
       <header className="no-print sticky top-0 z-30 bg-brand-navy text-white shadow-md">
         <div className="max-w-7xl mx-auto px-4 min-h-16 py-2 flex items-center justify-between gap-3">
@@ -362,7 +379,13 @@ const MainShell: React.FC = () => {
           {/* Owner Exclusive Routes */}
           {user?.role === 'owner' && activeTab === 'overview' && (
             <OwnerDashboardOverview
-              onNavigateTab={(tab) => setActiveTab(tab)}
+              onNavigateTab={(tab) => {
+                if (tab === 'poster') {
+                  setPosterOpen(true);
+                  return;
+                }
+                setActiveTab(tab);
+              }}
               accessMode={settings?.access_mode}
               onRefreshCatalog={loadCatalog}
             />
@@ -415,6 +438,22 @@ const MainShell: React.FC = () => {
         accessMode={settings?.access_mode}
       />
     </div>
+    )}
+    <ShopPosterModal
+      open={posterOpen}
+      standalone={isPosterRoute}
+      onClose={() => {
+        setPosterOpen(false);
+        if (isPosterRoute) {
+          setIsPosterRoute(false);
+          if (typeof window !== 'undefined' && window.location.pathname === '/poster') {
+            window.history.replaceState({}, '', '/');
+          }
+        }
+      }}
+      settings={settings}
+    />
+    </>
   );
 };
 

@@ -14,6 +14,7 @@ import {
   Check,
   Download,
   ShieldCheck,
+  Printer,
 } from 'lucide-react';
 
 interface DashboardStats {
@@ -228,6 +229,14 @@ export const OwnerDashboardOverview: React.FC<Props> = ({
                 <MessageCircle className="w-3.5 h-3.5" />
                 Share App Link on WhatsApp
               </a>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('poster')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 text-white text-xs font-bold hover:bg-amber-600 shadow-sm"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print Shop QR Poster (EN + తెలుగు)
+              </button>
             </div>
           </div>
         </div>
@@ -354,6 +363,14 @@ export const OwnerDashboardOverview: React.FC<Props> = ({
         >
           <PackagePlus className="w-4 h-4" />
           Staff Shop Requests ({stats?.pendingStaffShopRequests || 0})
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigateTab('poster')}
+          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
+        >
+          <Printer className="w-4 h-4" />
+          Print Shop QR Poster (App + Web Link)
         </button>
       </div>
     </div>
