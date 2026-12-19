@@ -33,6 +33,8 @@ import {
   Wifi,
   WifiOff,
   Languages,
+  Server,
+  RefreshCw,
 } from 'lucide-react';
 
 interface NavItem {
@@ -42,7 +44,7 @@ interface NavItem {
 }
 
 const MainShell: React.FC = () => {
-  const { user, loadingAuth, lang, setLang, logout, syncConnected, syncTick } = useApp();
+  const { user, loadingAuth, lang, setLang, logout, syncConnected, syncTick, serverUrl, updateServerUrl } = useApp();
   const t = useT(lang);
 
   const [activeTab, setActiveTab] = useState<string>('showcase');
@@ -52,6 +54,8 @@ const MainShell: React.FC = () => {
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [publicAnnouncements, setPublicAnnouncements] = useState<Announcement[]>([]);
+  const [catalogError, setCatalogError] = useState<string>('');
+  const [quickServerInput, setQuickServerInput] = useState<string>(serverUrl || '');
 
   const [preselectedProduct, setPreselectedProduct] = useState<Product | null>(null);
   const [billingJump, setBillingJump] = useState<{
@@ -59,8 +63,13 @@ const MainShell: React.FC = () => {
     mode: 'auto_bill' | 'manual_credit' | 'history';
   } | null>(null);
 
+  useEffect(() => {
+    setQuickServerInput(serverUrl || '');
+  }, [serverUrl]);
+
   const loadCatalog = useCallback(async () => {
     try {
+      setCatalogError('');
       const [catData, annData] = await Promise.all([
         apiFetch<{ settings: ShopSettings; categories: Category[]; products: Product[] }>('/api/catalog/public'),
         apiFetch<{ announcements: Announcement[] }>('/api/announcements'),
@@ -69,10 +78,10 @@ const MainShell: React.FC = () => {
       setCategories(catData.categories);
       setProducts(catData.products);
       setPublicAnnouncements(annData.announcements);
-    } catch {
-      // handled gracefully
+    } catch (err: any) {
+      setCatalogError(err?.message || 'Unable to reach server');
     }
-  }, []);
+  }, [serverUrl]);
 
   useEffect(() => {
     loadCatalog();
@@ -263,6 +272,53 @@ const MainShell: React.FC = () => {
 
         {/* Active Workspace Pane */}
         <main className="flex-1 min-w-0 space-y-5">
+          {catalogError && (
+            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 shadow-sm space-y-3">
+              <div className="flex items-start gap-2.5">
+                <Server className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                <div className="text-xs text-amber-950 space-y-1">
+                  <div className="font-extrabold text-sm">
+                    {lang === 'te' ? 'సర్వర్‌కు కనెక్ట్ కాలేదు' : 'Connect App to Your Shop Server'} ({catalogError})
+                  </div>
+                  <p>
+                    {lang === 'te'
+                      ? 'మీ Render URL (ఉదా: https://svr-hardware-salur.onrender.com) లేదా షాపు Wi-Fi లింక్‌ను క్రింద పేస్ట్ చేసి Save & Connect నొక్కండి:'
+                      : 'Paste your live Render HTTPS URL (e.g. https://svr-hardware-salur.onrender.com) or local shop Wi-Fi URL below and tap Save & Connect:'}
+                  </p>
+                </div>
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  updateServerUrl(quickServerInput);
+                  setTimeout(() => loadCatalog(), 100);
+                }}
+                className="flex flex-col sm:flex-row gap-2"
+              >
+                <input
+                  type="url"
+                  value={quickServerInput}
+                  onChange={(e) => setQuickServerInput(e.target.value)}
+                  placeholder="https://svr-hardware-salur.onrender.com"
+                  className="flex-1 px-3.5 py-2 rounded-xl border border-amber-300 bg-white text-sm"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-brand-navy text-white text-xs font-bold hover:bg-brand-blue shrink-0"
+                >
+                  Save &amp; Connect
+                </button>
+                <button
+                  type="button"
+                  onClick={() => loadCatalog()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-amber-300 text-amber-900 text-xs font-bold shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Retry
+                </button>
+              </form>
+            </div>
+          )}
+
           {/* Prompt Customer / Staff to change initial password via WhatsApp OTP if flagged */}
           {user && user.role !== 'owner' && (user.mustChangePassword || activeTab === 'my_bills' || activeTab === 'attendance') && (
             <OtpPasswordSection />
