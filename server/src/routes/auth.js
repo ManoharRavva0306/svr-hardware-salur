@@ -226,43 +226,169 @@ router.post('/otp/verify-reset', asyncHandler(async (req, res) => {
   });
 }));
 
-// GET /api/auth/otp/pending
-router.get('/otp/pending', authenticate, requireRole('owner'), asyncHandler(async (_req, res) => {
+function formatOtpRow(r, shopName) {
+  const expired = new Date(r.expires_at).getTime() < Date.now();
+  const msg = r.otp_preview
+    ? `[${shopName}]\nHello ${r.user_name} (${r.user_code}),\nYour OTP to change your password is: ${r.otp_preview}\nValid for 10-15 minutes.`
+    : '';
+  return {
+    id: r.id,
+    userCode: r.user_code,
+    userName: r.user_name,
+    userRole: r.user_role,
+    phone: r.phone,
+    otpCode: r.otp_preview || null,
+    deliveryChannel: r.delivery_channel,
+    deliveryStatus: r.delivery_status,
+    deliveryDetail: r.delivery_detail,
+    approvedBy: r.approved_by || '',
+    expired,
+    expiresAt: r.expires_at,
+    createdAt: r.created_at,
+    whatsappShareUrl: msg ? buildWhatsAppShareUrl(r.phone, msg) : null,
+  };
+}
+
+// GET /api/auth/otp/pending (Owner & Staff)
+router.get('/otp/pending', authenticate, requireRole('owner', 'staff'), asyncHandler(async (req, res) => {
+  const onlyNonOwner = req.user.role === 'staff' ? " AND u.role != 'owner'" : '';
   const rows = await queryAll(`
     SELECT o.*, u.name AS user_name, u.role AS user_role
     FROM otp_requests o
     JOIN users u ON u.id = o.user_id
-    WHERE o.verified = 0
+    WHERE o.verified = 0${onlyNonOwner}
     ORDER BY o.created_at DESC
-    LIMIT 30
+    LIMIT 40
   `);
 
   const shopRow = await queryOne("SELECT value FROM shop_settings WHERE key = 'shop_name_en'");
   const shopName = shopRow?.value || 'Sri Venkata Ramana Hardware';
 
-  const formatted = rows.map((r) => {
-    const expired = new Date(r.expires_at).getTime() < Date.now();
-    const msg = r.otp_preview
-      ? `[${shopName}]\nHello ${r.user_name} (${r.user_code}),\nYour OTP to change your password is: ${r.otp_preview}\nValid for 10 minutes.`
-      : '';
-    return {
-      id: r.id,
-      userCode: r.user_code,
-      userName: r.user_name,
-      userRole: r.user_role,
-      phone: r.phone,
-      otpCode: r.otp_preview || null,
-      deliveryChannel: r.delivery_channel,
-      deliveryStatus: r.delivery_status,
-      deliveryDetail: r.delivery_detail,
-      expired,
-      expiresAt: r.expires_at,
-      createdAt: r.created_at,
-      whatsappShareUrl: msg ? buildWhatsAppShareUrl(r.phone, msg) : null,
-    };
+  res.json({ otpRequests: rows.map((r) => formatOtpRow(r, shopName)) });
+}));
+
+// POST /api/auth/otp/generate-for-user (Owner & Staff can create/approve OTP for users)
+router.post('/otp/generate-for-user', authenticate, requireRole('owner', 'staff'), asyncHandler(async (req, res) => {
+  const { userCode } = req.body || {};
+  if (!userCode || !String(userCode).trim()) {
+    return res.status(400).json({ error: 'User ID is required' });
+  }
+
+  const targetUser = await queryOne(
+    'SELECT * FROM users WHERE UPPER(user_code) = ? AND is_active = 1',
+    [String(userCode).trim().toUpperCase()]
+  );
+  if (!targetUser) {
+    return res.status(404).json({ error: 'Active User ID not found' });
+  }
+  if (req.user.role === 'staff' && targetUser.role === 'owner') {
+    return res.status(403).json({ error: 'Staff cannot create OTP for Owner account' });
+  }
+  if (!targetUser.phone) {
+    return res.status(400).json({ error: 'No mobile number registered for this User ID' });
+  }
+
+  const otp = generateOtpCode();
+  const otpHash = hashOtp(otp);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
+  const shopRow = await queryOne("SELECT value FROM shop_settings WHERE key = 'shop_name_en'");
+  const shopName = shopRow?.value || 'Sri Venkata Ramana Hardware';
+
+  const delivery = await sendWhatsAppOtp({
+    phone: targetUser.phone,
+    userName: targetUser.name,
+    userCode: targetUser.user_code,
+    otp,
+    shopName,
   });
 
-  res.json({ otpRequests: formatted });
+  // Clear older unverified OTPs for same user so queue stays clean
+  await runSql('UPDATE otp_requests SET verified = -1 WHERE user_id = ? AND verified = 0', [targetUser.id]);
+
+  const otpId = makeId('OTP');
+  const approverLabel = `${req.user.name} (${req.user.user_code})`;
+  await runSql(
+    `INSERT INTO otp_requests
+      (id, user_id, user_code, phone, otp_hash, otp_preview, purpose, delivery_channel, delivery_status, delivery_detail, approved_by, expires_at, attempts, verified, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'password_change', ?, ?, ?, ?, ?, 0, 0, ?)`,
+    [
+      otpId,
+      targetUser.id,
+      targetUser.user_code,
+      targetUser.phone,
+      otpHash,
+      otp,
+      delivery.channel,
+      delivery.status === 'sent' ? 'sent' : 'approved',
+      `Created by ${approverLabel}`,
+      approverLabel,
+      expiresAt,
+      now.toISOString(),
+    ]
+  );
+
+  const createdRow = await queryOne(
+    `SELECT o.*, u.name AS user_name, u.role AS user_role
+     FROM otp_requests o JOIN users u ON u.id = o.user_id
+     WHERE o.id = ?`,
+    [otpId]
+  );
+
+  broadcastSync('otp', 'created', { id: otpId });
+  res.status(201).json({ otpRequest: formatOtpRow(createdRow, shopName) });
+}));
+
+// POST /api/auth/otp/:id/approve (Owner & Staff approve & mark sent)
+router.post('/otp/:id/approve', authenticate, requireRole('owner', 'staff'), asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const row = await queryOne(
+    `SELECT o.*, u.name AS user_name, u.role AS user_role
+     FROM otp_requests o JOIN users u ON u.id = o.user_id
+     WHERE o.id = ?`,
+    [id]
+  );
+  if (!row) {
+    return res.status(404).json({ error: 'OTP request not found' });
+  }
+  if (req.user.role === 'staff' && row.user_role === 'owner') {
+    return res.status(403).json({ error: 'Staff cannot approve Owner OTP requests' });
+  }
+
+  const shopRow = await queryOne("SELECT value FROM shop_settings WHERE key = 'shop_name_en'");
+  const shopName = shopRow?.value || 'Sri Venkata Ramana Hardware';
+  const approverLabel = `${req.user.name} (${req.user.user_code})`;
+
+  await runSql(
+    "UPDATE otp_requests SET delivery_status = 'approved', approved_by = ?, delivery_detail = ? WHERE id = ?",
+    [approverLabel, `Approved by ${approverLabel}`, id]
+  );
+
+  const updated = await queryOne(
+    `SELECT o.*, u.name AS user_name, u.role AS user_role
+     FROM otp_requests o JOIN users u ON u.id = o.user_id
+     WHERE o.id = ?`,
+    [id]
+  );
+
+  broadcastSync('otp', 'updated', { id });
+  res.json({ otpRequest: formatOtpRow(updated, shopName) });
+}));
+
+// DELETE /api/auth/otp/:id (Dismiss / clear OTP request)
+router.delete('/otp/:id', authenticate, requireRole('owner', 'staff'), asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const row = await queryOne(
+    `SELECT o.id, u.role AS user_role FROM otp_requests o JOIN users u ON u.id = o.user_id WHERE o.id = ?`,
+    [id]
+  );
+  if (!row) return res.status(404).json({ error: 'OTP request not found' });
+  if (req.user.role === 'staff' && row.user_role === 'owner') {
+    return res.status(403).json({ error: 'Staff cannot modify Owner OTP requests' });
+  }
+  await runSql('UPDATE otp_requests SET verified = -1 WHERE id = ?', [id]);
+  broadcastSync('otp', 'deleted', { id });
+  res.json({ dismissed: true });
 }));
 
 module.exports = router;

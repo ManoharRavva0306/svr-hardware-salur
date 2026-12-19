@@ -204,5 +204,52 @@ export interface ShopSettings {
   hours_te: string;
   promo_banner_en: string;
   promo_banner_te: string;
-  [key: string]: string;
+  last_updated_at?: string;
+  last_update_note_en?: string;
+  last_update_note_te?: string;
+  [key: string]: string | undefined;
+}
+
+export interface SupplierPayment {
+  id: string;
+  amount: number;
+  paymentDate: string;
+  paymentMode: 'cash' | 'upi' | 'bank' | 'cheque';
+  collectedBy: string;
+  notes: string;
+  createdAt: string;
+}
+
+export interface SupplierBill {
+  id: string;
+  billNo: string;
+  shopName: string;
+  place: string;
+  billAmount: number;
+  paidAmount: number;
+  balanceDue: number;
+  status: 'pending' | 'partial' | 'settled';
+  billDate: string;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+  payments: SupplierPayment[];
+}
+
+export interface SupplierSummary {
+  totalBillsCount: number;
+  pendingBillsCount: number;
+  totalBilledAmount: number;
+  totalPaidAmount: number;
+  totalBalancePayable: number;
+}
+
+export interface SupplierShopGroup {
+  shopName: string;
+  place: string;
+  billsCount: number;
+  pendingBillsCount: number;
+  totalBilled: number;
+  totalPaid: number;
+  balanceDue: number;
 }

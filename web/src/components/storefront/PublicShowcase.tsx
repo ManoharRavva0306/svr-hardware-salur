@@ -125,6 +125,12 @@ export const PublicShowcase: React.FC<Props> = ({
                 <MessageCircle className="w-3.5 h-3.5" />
                 {lang === 'te' ? 'WhatsApp ద్వారా తక్షణ అప్‌డేట్స్' : 'WhatsApp Order & Bill Updates'}
               </span>
+              {settings?.last_updated_at && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/15 border border-white/25 text-white text-xs font-bold">
+                  <Clock className="w-3.5 h-3.5 text-amber-300" />
+                  {lang === 'te' ? 'తాజా అప్‌డేట్:' : 'Latest Update:'} {settings.last_updated_at}
+                </span>
+              )}
             </div>
 
             <h1 className="text-2xl sm:text-4xl lg:text-[40px] font-extrabold leading-tight tracking-tight">

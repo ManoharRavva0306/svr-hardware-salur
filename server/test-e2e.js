@@ -151,7 +151,7 @@ async function runTests() {
     assert.equal(resetRes.status, 200);
     const custToken = resetRes.data.token;
 
-    // 6. Staff strict isolation
+    // 6. Staff strict billing isolation + Staff OTP Desk access
     const staffLogin = await req('POST', '/api/auth/login', {
       userCode: staffCreds.userCode,
       password: staffCreds.password,
@@ -159,9 +159,40 @@ async function runTests() {
     assert.equal(staffLogin.status, 200);
     const staffToken = staffLogin.data.token;
     assert.equal((await req('GET', '/api/bills', undefined, staffToken)).status, 403);
+    assert.equal((await req('GET', '/api/suppliers/bills', undefined, staffToken)).status, 403);
     const staffCatalog = await req('GET', '/api/catalog/public', undefined, staffToken);
     assert.equal(staffCatalog.data.products[0].basePrice, null);
-    console.log('✓ Staff isolation & WhatsApp OTP reset verified');
+
+    // Staff can look up users (non-financial), generate OTPs for customers, and approve/send OTPs
+    const staffLookup = await req('GET', '/api/users/lookup', undefined, staffToken);
+    assert.equal(staffLookup.status, 200);
+    assert.ok(staffLookup.data.users.some((u) => u.userCode === genCreds.userCode));
+    assert.equal(staffLookup.data.users.some((u) => u.role === 'owner'), false);
+
+    const staffGenOwner = await req('POST', '/api/auth/otp/generate-for-user', { userCode: 'VRRLMJ' }, staffToken);
+    assert.equal(staffGenOwner.status, 403);
+
+    const staffGenCust = await req(
+      'POST',
+      '/api/auth/otp/generate-for-user',
+      { userCode: genCreds.userCode },
+      staffToken
+    );
+    assert.equal(staffGenCust.status, 201);
+    assert.ok(staffGenCust.data.otpRequest.otpCode);
+    assert.ok(staffGenCust.data.otpRequest.whatsappShareUrl.includes('wa.me/919876543210'));
+    const staffPending = await req('GET', '/api/auth/otp/pending', undefined, staffToken);
+    assert.equal(staffPending.status, 200);
+    assert.ok(staffPending.data.otpRequests.length >= 1);
+    const staffApprove = await req(
+      'POST',
+      `/api/auth/otp/${staffGenCust.data.otpRequest.id}/approve`,
+      {},
+      staffToken
+    );
+    assert.equal(staffApprove.status, 200);
+    assert.equal(staffApprove.data.otpRequest.deliveryStatus, 'approved');
+    console.log('✓ Staff isolation & Staff OTP Desk (create/approve/send) verified');
 
     // 7. Auto-billing & Daily credit return WhatsApp update links
     const autoBill = await req(
@@ -251,6 +282,57 @@ async function runTests() {
     assert.equal(ann.status, 201);
     assert.ok(ann.data.whatsappUpdates[0].whatsappUrl.includes('wa.me/919876543210'));
     console.log('✓ WhatsApp updates on bills, orders, and announcements verified');
+
+    // 10. Stock Buyers (Wholesale purchase bills + collection payments) & Admin Latest Update Date
+    const supBill = await req(
+      'POST',
+      '/api/suppliers/bills',
+      {
+        billNo: 'VZM-901',
+        shopName: 'Sri Lakshmi Traders',
+        place: 'Vizianagaram',
+        billAmount: 18500,
+        billDate: '2026-12-19',
+        notes: 'PP Rope & Shade Net stock',
+      },
+      ownerToken
+    );
+    assert.equal(supBill.status, 201);
+    assert.equal(supBill.data.bill.balanceDue, 18500);
+
+    const supPay = await req(
+      'POST',
+      `/api/suppliers/bills/${supBill.data.bill.id}/pay`,
+      {
+        amount: 8500,
+        paymentMode: 'cash',
+        collectedBy: 'Srinivas',
+        paymentDate: '2026-12-19',
+      },
+      ownerToken
+    );
+    assert.equal(supPay.status, 200);
+    assert.equal(supPay.data.bill.balanceDue, 10000);
+    assert.equal(supPay.data.bill.status, 'partial');
+
+    const supList = await req('GET', '/api/suppliers/bills', undefined, ownerToken);
+    assert.equal(supList.status, 200);
+    assert.equal(supList.data.summary.totalBalancePayable, 10000);
+    assert.equal(supList.data.byShop[0].shopName, 'Sri Lakshmi Traders');
+
+    const updSettings = await req(
+      'PATCH',
+      '/api/catalog/settings',
+      {
+        last_updated_at: '2026-12-20',
+        last_update_note_en: 'Paints and Ropes stock refreshed',
+      },
+      ownerToken
+    );
+    assert.equal(updSettings.status, 200);
+    const pubAfterUpd = await req('GET', '/api/catalog/public');
+    assert.equal(pubAfterUpd.data.settings.last_updated_at, '2026-12-20');
+    console.log('✓ Stock Buyers collection credit ledger & Admin latest update date verified');
 
     console.log('\nALL PRODUCTION E2E TESTS PASSED SUCCESSFULLY!');
   } finally {

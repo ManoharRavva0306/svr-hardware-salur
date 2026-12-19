@@ -17,6 +17,7 @@ const billRoutes = require('./routes/bills');
 const requestRoutes = require('./routes/requests');
 const staffRoutes = require('./routes/staff');
 const announcementRoutes = require('./routes/announcements');
+const supplierRoutes = require('./routes/suppliers');
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
@@ -90,6 +91,8 @@ app.get('/api/owner/dashboard', authenticate, requireRole('owner'), asyncHandler
     pendingOrdersRow,
     pendingShopRow,
     pendingOtpsRow,
+    supplierPayableRow,
+    lastUpdatedRow,
   ] = await Promise.all([
     queryOne("SELECT COUNT(*) AS c FROM users WHERE role = 'customer' AND is_active = 1"),
     queryOne("SELECT COUNT(*) AS c FROM users WHERE role = 'staff' AND is_active = 1"),
@@ -102,6 +105,10 @@ app.get('/api/owner/dashboard', authenticate, requireRole('owner'), asyncHandler
     queryOne("SELECT COUNT(*) AS c FROM product_requests WHERE status IN ('ordered', 'arriving')"),
     queryOne("SELECT COUNT(*) AS c FROM staff_shop_requests WHERE status = 'pending'"),
     queryOne('SELECT COUNT(*) AS c FROM otp_requests WHERE verified = 0'),
+    queryOne(
+      'SELECT COALESCE(SUM(CASE WHEN bill_amount > paid_amount THEN bill_amount - paid_amount ELSE 0 END), 0) AS payable, COALESCE(SUM(CASE WHEN bill_amount > paid_amount THEN 1 ELSE 0 END), 0) AS cnt FROM supplier_bills'
+    ),
+    queryOne("SELECT value FROM shop_settings WHERE key = 'last_updated_at'"),
   ]);
 
   res.json({
@@ -114,6 +121,9 @@ app.get('/api/owner/dashboard', authenticate, requireRole('owner'), asyncHandler
     pendingCustomerOrders: Number(pendingOrdersRow?.c || 0),
     pendingStaffShopRequests: Number(pendingShopRow?.c || 0),
     pendingOtpRequests: Number(pendingOtpsRow?.c || 0),
+    totalSupplierPayable: Number(supplierPayableRow?.payable || 0),
+    pendingSupplierBillsCount: Number(supplierPayableRow?.cnt || 0),
+    lastUpdatedAt: lastUpdatedRow?.value || today,
     lanUrls: getLanUrls(),
   });
 }));
@@ -126,6 +136,7 @@ app.use('/api/bills', billRoutes);
 app.use('/api/requests', requestRoutes);
 app.use('/api/staff', staffRoutes);
 app.use('/api/announcements', announcementRoutes);
+app.use('/api/suppliers', supplierRoutes);
 
 // Android Mobile App APK Download
 function handleApkDownload(_req, res) {

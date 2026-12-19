@@ -16,6 +16,8 @@ import { OwnerDashboardOverview } from './components/owner/OwnerDashboardOvervie
 import { OwnerUsersPanel } from './components/owner/OwnerUsersPanel';
 import { OwnerBillingPanel } from './components/owner/OwnerBillingPanel';
 import { OwnerCatalogManager } from './components/owner/OwnerCatalogManager';
+import { OwnerStockBuyersPanel } from './components/owner/OwnerStockBuyersPanel';
+import { OtpDeskPanel } from './components/common/OtpDeskPanel';
 import { ShopPosterModal } from './components/owner/ShopPosterModal';
 import {
   Store,
@@ -36,6 +38,8 @@ import {
   Languages,
   Server,
   RefreshCw,
+  Building2,
+  KeyRound,
 } from 'lucide-react';
 
 interface NavItem {
@@ -126,6 +130,7 @@ const MainShell: React.FC = () => {
       return [
         { id: 'overview', label: t.navOverview, icon: <LayoutDashboard className="w-4 h-4" /> },
         { id: 'billing', label: t.navBilling, icon: <Receipt className="w-4 h-4" /> },
+        { id: 'suppliers', label: t.navStockBuyers, icon: <Building2 className="w-4 h-4" /> },
         { id: 'customers', label: t.navCustomers, icon: <Users className="w-4 h-4" /> },
         { id: 'orders', label: t.navOrders, icon: <ClipboardList className="w-4 h-4" /> },
         { id: 'catalog', label: t.navCatalog, icon: <Boxes className="w-4 h-4" /> },
@@ -136,9 +141,10 @@ const MainShell: React.FC = () => {
       ];
     }
     if (user.role === 'staff') {
-      // Strictly NO billing or credit tabs for staff!
+      // Strictly NO billing or credit tabs for staff! Staff CAN manage OTP requests.
       return [
         { id: 'orders', label: t.navOrders, icon: <ClipboardList className="w-4 h-4" /> },
+        { id: 'otp_desk', label: t.navOtpDesk, icon: <KeyRound className="w-4 h-4" /> },
         { id: 'shop_requests', label: t.navShopRequests, icon: <PackagePlus className="w-4 h-4" /> },
         { id: 'attendance', label: t.navAttendance, icon: <CalendarCheck className="w-4 h-4" /> },
         { id: 'announcements', label: t.navAnnouncements, icon: <Megaphone className="w-4 h-4" /> },
@@ -178,24 +184,24 @@ const MainShell: React.FC = () => {
     <div className="min-h-screen flex flex-col bg-slate-50 app-shell-root">
       {/* Top App Bar */}
       <header className="no-print sticky top-0 z-30 bg-brand-navy text-white shadow-md">
-        <div className="max-w-7xl mx-auto px-4 min-h-16 py-2 flex items-center justify-between gap-3">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 min-h-14 sm:min-h-16 py-2 flex items-center justify-between gap-2 sm:gap-3">
           <button
             type="button"
             onClick={() => setActiveTab(user?.role === 'owner' ? 'overview' : 'showcase')}
-            className="flex items-center gap-3 text-left min-w-0"
+            className="flex items-center gap-2 sm:gap-3 text-left min-w-0 flex-1"
           >
-            <div className="w-11 h-11 rounded-xl bg-white p-0.5 flex items-center justify-center shrink-0 shadow overflow-hidden">
+            <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-white p-0.5 flex items-center justify-center shrink-0 shadow overflow-hidden">
               <img
                 src="/logo.jpg"
                 alt="Sri Venkata Ramana Hardware & Plastic Ropes"
                 className="w-full h-full object-contain rounded-lg"
               />
             </div>
-            <div className="min-w-0">
-              <div className="font-extrabold text-sm sm:text-base truncate">
+            <div className="min-w-0 flex-1">
+              <div className="font-extrabold text-xs sm:text-base truncate leading-tight">
                 {lang === 'te' ? 'శ్రీ వెంకటరమణ హార్డ్‌వేర్ & ప్లాస్టిక్ రోప్స్' : 'Sri Venkata Ramana Hardware & Plastic Ropes'}
               </div>
-              <div className="flex items-center gap-2 text-[11px] text-slate-300 truncate">
+              <div className="flex items-center gap-1.5 sm:gap-2 text-[10.5px] sm:text-[11px] text-slate-300 truncate">
                 <span className="inline-flex items-center gap-1 shrink-0">
                   {syncConnected ? (
                     <>
@@ -218,11 +224,11 @@ const MainShell: React.FC = () => {
             </div>
           </button>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setLang(lang === 'en' ? 'te' : 'en')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold border border-white/15"
+              className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-[11px] sm:text-xs font-bold border border-white/15"
             >
               <Languages className="w-3.5 h-3.5 text-amber-300" />
               {t.changeLang}
@@ -232,7 +238,7 @@ const MainShell: React.FC = () => {
               <button
                 type="button"
                 onClick={logout}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/90 hover:bg-rose-600 text-xs font-bold"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-rose-500/90 hover:bg-rose-600 text-[11px] sm:text-xs font-bold"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">{t.logout}</span>
@@ -241,7 +247,7 @@ const MainShell: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setLoginOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold shadow"
+                className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold shadow"
               >
                 <LogIn className="w-3.5 h-3.5" />
                 {t.login}
@@ -365,9 +371,12 @@ const MainShell: React.FC = () => {
           )}
           {user?.role === 'customer' && activeTab === 'my_bills' && <CustomerBillsPanel />}
 
-          {/* Staff + Owner Shared Order & Shop Stock Routes */}
+          {/* Staff + Owner Shared Order, Shop Stock & OTP Desk Routes */}
           {(user?.role === 'staff' || user?.role === 'owner') && activeTab === 'orders' && (
             <OrdersManagementPanel />
+          )}
+          {(user?.role === 'staff' || user?.role === 'owner') && activeTab === 'otp_desk' && (
+            <OtpDeskPanel />
           )}
           {(user?.role === 'staff' || user?.role === 'owner') && activeTab === 'shop_requests' && (
             <StaffShopRequestsPanel categories={categories} />
@@ -387,9 +396,11 @@ const MainShell: React.FC = () => {
                 setActiveTab(tab);
               }}
               accessMode={settings?.access_mode}
+              settings={settings}
               onRefreshCatalog={loadCatalog}
             />
           )}
+          {user?.role === 'owner' && activeTab === 'suppliers' && <OwnerStockBuyersPanel />}
           {user?.role === 'owner' && activeTab === 'customers' && (
             <OwnerUsersPanel
               onJumpToBilling={(customer, mode) => {
@@ -410,6 +421,39 @@ const MainShell: React.FC = () => {
           {user?.role === 'owner' && activeTab === 'catalog' && (
             <OwnerCatalogManager categories={categories} products={products} onRefresh={loadCatalog} />
           )}
+
+          {/* Persistent Website & Mobile App Disclaimer + Admin Latest Update Date Footer */}
+          <footer className="no-print mt-6 rounded-2xl border border-slate-200 bg-white/95 p-3.5 sm:p-4 text-[11px] sm:text-xs text-slate-600 shadow-sm space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+              <span className="font-extrabold text-brand-navy">
+                {lang === 'te'
+                  ? 'శ్రీ వెంకటరమణ హార్డ్‌వేర్ & ప్లాస్టిక్ రోప్స్ — సాలూరు'
+                  : 'Sri Venkata Ramana Hardware & Plastic Ropes — Salur'}
+              </span>
+              {settings?.last_updated_at && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900 font-bold text-[11px]">
+                  {lang === 'te' ? 'తాజా అప్‌డేట్ తేదీ:' : 'Latest Update Date:'}{' '}
+                  <span className="font-mono">{settings.last_updated_at}</span>
+                </span>
+              )}
+            </div>
+            {settings?.last_update_note_en && (
+              <div className="text-[11px] font-semibold text-brand-blue">
+                {lang === 'te' ? 'అప్‌డేట్ వివరాలు: ' : 'Latest Update: '}
+                {settings.last_update_note_en}
+              </div>
+            )}
+            <p className="leading-relaxed text-slate-600">
+              {lang === 'te'
+                ? 'గమనిక: ఇక్కడ చూపిన వస్తువుల ధరలు మరియు వెబ్‌సైట్ / యాప్ వివరాలు ఎప్పటికప్పుడు అప్‌డేట్ కాకపోవచ్చు. బిల్లింగ్ చేసే ముందు తుది ధరలు మరియు సరుకు వివరాలను షాపులో నిర్ధారించుకోగలరు.'
+                : 'Disclaimer: Prices, stock availability, and website/app details shown here may not always be updated in real time. Final rates and availability will be confirmed at the shop to avoid any conflict or discrepancy.'}
+            </p>
+            <p className="leading-relaxed text-slate-400 text-[10.5px]">
+              {lang === 'te'
+                ? 'Disclaimer: Prices & website/app details may not be updated in real time; final rates are confirmed at the shop.'
+                : 'గమనిక: ఇక్కడ చూపిన ధరలు మరియు వెబ్‌సైట్ / యాప్ వివరాలు అప్‌డేట్ కాకపోవచ్చు; తుది ధరలు షాపులో నిర్ధారించబడతాయి.'}
+            </p>
+          </footer>
         </main>
       </div>
 

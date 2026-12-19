@@ -57,6 +57,8 @@ export const translations = {
     navShopRequests: 'Shop Stock Requests',
     navMyBills: 'My Credit & Bills',
     navRequestProduct: 'Request Product',
+    navStockBuyers: 'Stock Buyers',
+    navOtpDesk: 'WhatsApp OTP Desk',
 
     // Roles
     ownerRole: 'Owner / Admin',
@@ -172,6 +174,8 @@ export const translations = {
     navShopRequests: 'షాపుకు కావలసిన సరుకు',
     navMyBills: 'నా క్రెడిట్ & బిల్లులు',
     navRequestProduct: 'కొత్త వస్తువు అడగండి',
+    navStockBuyers: 'స్టాక్ కొనుగోలు (సప్లయర్స్)',
+    navOtpDesk: 'WhatsApp OTP డెస్క్',
 
     // Roles
     ownerRole: 'యజమాని / అడ్మిన్',

@@ -43,13 +43,19 @@ router.get('/customer-types', authenticate, requireRole('owner'), asyncHandler(a
   res.json({ types: Array.from(merged) });
 }));
 
-// GET /api/users/lookup (Owner only)
-router.get('/lookup', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
+// GET /api/users/lookup (Owner & Staff — non-financial lookup only)
+router.get('/lookup', authenticate, requireRole('owner', 'staff'), asyncHandler(async (req, res) => {
   const q = String(req.query.q || '').trim().toLowerCase();
   const role = req.query.role ? String(req.query.role) : null;
   let sql = 'SELECT id, user_code, name, role, customer_type, phone FROM users WHERE is_active = 1';
   const params = [];
+  if (req.user.role === 'staff') {
+    sql += " AND role != 'owner'";
+  }
   if (role && ['customer', 'staff', 'owner'].includes(role)) {
+    if (req.user.role === 'staff' && role === 'owner') {
+      return res.json({ users: [] });
+    }
     sql += ' AND role = ?';
     params.push(role);
   }

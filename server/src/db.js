@@ -231,6 +231,36 @@ const SCHEMA_STATEMENTS = [
     data_base64 TEXT NOT NULL,
     created_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS supplier_bills (
+    id TEXT PRIMARY KEY,
+    bill_no TEXT NOT NULL,
+    shop_name TEXT NOT NULL,
+    place TEXT NOT NULL,
+    bill_amount REAL NOT NULL,
+    paid_amount REAL NOT NULL DEFAULT 0,
+    bill_date TEXT NOT NULL,
+    notes TEXT DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (created_by) REFERENCES users(id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_supplier_bills_shop ON supplier_bills(shop_name)`,
+  `CREATE INDEX IF NOT EXISTS idx_supplier_bills_date ON supplier_bills(bill_date)`,
+  `CREATE TABLE IF NOT EXISTS supplier_payments (
+    id TEXT PRIMARY KEY,
+    supplier_bill_id TEXT NOT NULL,
+    amount REAL NOT NULL,
+    payment_date TEXT NOT NULL,
+    payment_mode TEXT NOT NULL DEFAULT 'cash' CHECK(payment_mode IN ('cash', 'upi', 'bank', 'cheque')),
+    collected_by TEXT DEFAULT '',
+    notes TEXT DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (supplier_bill_id) REFERENCES supplier_bills(id) ON DELETE CASCADE,
+    FOREIGN KEY (created_by) REFERENCES users(id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_supplier_payments_bill ON supplier_payments(supplier_bill_id)`,
 ];
 
 async function initSchema() {
@@ -240,6 +270,11 @@ async function initSchema() {
   await runSql('PRAGMA foreign_keys = ON');
   for (const stmt of SCHEMA_STATEMENTS) {
     await runSql(stmt);
+  }
+  try {
+    await runSql("ALTER TABLE otp_requests ADD COLUMN approved_by TEXT DEFAULT ''");
+  } catch {
+    // Column already exists
   }
 }
 
@@ -586,9 +621,22 @@ async function seedIfEmpty() {
   await batchSql(statements);
 }
 
+async function ensureDefaultSettings() {
+  const today = new Date().toISOString().slice(0, 10);
+  const defaults = {
+    last_updated_at: today,
+    last_update_note_en: 'Initial catalog & portal launch',
+    last_update_note_te: 'కొత్త కేటలాగ్ & పోర్టల్ అప్‌డేట్ చేయబడింది',
+  };
+  for (const [k, v] of Object.entries(defaults)) {
+    await runSql('INSERT OR IGNORE INTO shop_settings (key, value) VALUES (?, ?)', [k, v]);
+  }
+}
+
 async function initDb() {
   await initSchema();
   await seedIfEmpty();
+  await ensureDefaultSettings();
 }
 
 module.exports = {
