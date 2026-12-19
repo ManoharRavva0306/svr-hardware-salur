@@ -1,0 +1,14 @@
+node_modules/
+.env
+server/.env
+server/data/*.sqlite
+server/data/*.sqlite-wal
+server/data/*.sqlite-shm
+server/uploads/*
+!server/uploads/.gitkeep
+web/dist/
+web/android/.gradle/
+web/android/app/build/
+web/android/build/
+web/android/local.properties
+*.log

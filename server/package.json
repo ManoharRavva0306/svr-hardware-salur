@@ -1,0 +1,19 @@
+{
+  "name": "svr-hardware-server",
+  "version": "1.0.0",
+  "description": "Synced Backend API, SQLite Database & Real-time WebSocket Hub for Sri Venkata Ramana Hardware and Plastic Ropes",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node --no-warnings src/index.js",
+    "dev": "node --no-warnings --watch src/index.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^1.4.5-lts.2",
+    "ws": "^8.18.1"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "svr-hardware-suite",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sri Venkata Ramana Hardware and Plastic Ropes - Unified Web & Mobile Sync Platform",
+  "scripts": {
+    "build": "npm --prefix web install && npm --prefix web run build && npm --prefix server install --omit=dev",
+    "start": "npm --prefix server start",
+    "test": "node --no-warnings server/test-e2e.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
