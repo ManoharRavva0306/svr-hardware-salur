@@ -1,13 +1,13 @@
 const express = require('express');
-const { db } = require('../db');
-const { authenticate, requireRole } = require('../middleware/auth');
+const { queryAll, queryOne, runSql, batchSql } = require('../db');
+const { asyncHandler, authenticate, requireRole } = require('../middleware/auth');
 const { makeId } = require('../utils/security');
 const { broadcastSync } = require('../services/syncHub');
 
 const router = express.Router();
 
-function generateNextShopReqCode() {
-  const rows = db.prepare("SELECT request_code FROM staff_shop_requests WHERE request_code LIKE 'SHOP-%'").all();
+async function generateNextShopReqCode() {
+  const rows = await queryAll("SELECT request_code FROM staff_shop_requests WHERE request_code LIKE 'SHOP-%'");
   let maxNum = 100;
   for (const r of rows) {
     const m = r.request_code.match(/(\d+)$/);
@@ -19,9 +19,8 @@ function generateNextShopReqCode() {
   return `SHOP-${maxNum + 1}`;
 }
 
-// --- Wanting Products for Shop ---
-// GET /api/staff/shop-requests (Owner & Staff)
-router.get('/shop-requests', authenticate, requireRole('owner', 'staff'), (req, res) => {
+// GET /api/staff/shop-requests
+router.get('/shop-requests', authenticate, requireRole('owner', 'staff'), asyncHandler(async (req, res) => {
   const { status, q } = req.query;
   let sql = `
     SELECT s.*, u.user_code AS staff_code, u.name AS staff_name
@@ -42,7 +41,7 @@ router.get('/shop-requests', authenticate, requireRole('owner', 'staff'), (req, 
   }
 
   sql += ' ORDER BY s.created_at DESC';
-  const rows = db.prepare(sql).all(...params);
+  const rows = await queryAll(sql, params);
   res.json({
     shopRequests: rows.map((r) => ({
       id: r.id,
@@ -62,43 +61,43 @@ router.get('/shop-requests', authenticate, requireRole('owner', 'staff'), (req, 
       updatedAt: r.updated_at,
     })),
   });
-});
+}));
 
-// POST /api/staff/shop-requests (Staff & Owner)
-router.post('/shop-requests', authenticate, requireRole('owner', 'staff'), (req, res) => {
+// POST /api/staff/shop-requests
+router.post('/shop-requests', authenticate, requireRole('owner', 'staff'), asyncHandler(async (req, res) => {
   const { categoryName, productName, quantity, urgency, notes, imageUrl } = req.body || {};
   if (!productName || !String(productName).trim()) {
     return res.status(400).json({ error: 'Product name is required' });
   }
 
   const id = makeId('SREQ');
-  const requestCode = generateNextShopReqCode();
+  const requestCode = await generateNextShopReqCode();
   const now = new Date().toISOString();
 
-  db.prepare(`
-    INSERT INTO staff_shop_requests (id, request_code, staff_id, category_name, product_name, quantity, urgency, notes, image_url, status, owner_note, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)
-  `).run(
-    id,
-    requestCode,
-    req.user.id,
-    String(categoryName || 'General').trim(),
-    String(productName).trim(),
-    String(quantity || '1').trim(),
-    urgency === 'urgent' ? 'urgent' : 'normal',
-    String(notes || '').trim(),
-    String(imageUrl || '').trim(),
-    now,
-    now
+  await runSql(
+    `INSERT INTO staff_shop_requests (id, request_code, staff_id, category_name, product_name, quantity, urgency, notes, image_url, status, owner_note, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)`,
+    [
+      id,
+      requestCode,
+      req.user.id,
+      String(categoryName || 'General').trim(),
+      String(productName).trim(),
+      String(quantity || '1').trim(),
+      urgency === 'urgent' ? 'urgent' : 'normal',
+      String(notes || '').trim(),
+      String(imageUrl || '').trim(),
+      now,
+      now,
+    ]
   );
 
-  const created = db
-    .prepare(`
-      SELECT s.*, u.user_code AS staff_code, u.name AS staff_name
-      FROM staff_shop_requests s JOIN users u ON u.id = s.staff_id
-      WHERE s.id = ?
-    `)
-    .get(id);
+  const created = await queryOne(
+    `SELECT s.*, u.user_code AS staff_code, u.name AS staff_name
+     FROM staff_shop_requests s JOIN users u ON u.id = s.staff_id
+     WHERE s.id = ?`,
+    [id]
+  );
 
   broadcastSync('staff_requests', 'created', { id });
   res.status(201).json({
@@ -120,12 +119,12 @@ router.post('/shop-requests', authenticate, requireRole('owner', 'staff'), (req,
       updatedAt: created.updated_at,
     },
   });
-});
+}));
 
-// PATCH /api/staff/shop-requests/:id (Owner only)
-router.patch('/shop-requests/:id', authenticate, requireRole('owner'), (req, res) => {
+// PATCH /api/staff/shop-requests/:id
+router.patch('/shop-requests/:id', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const existing = db.prepare('SELECT * FROM staff_shop_requests WHERE id = ?').get(id);
+  const existing = await queryOne('SELECT * FROM staff_shop_requests WHERE id = ?', [id]);
   if (!existing) return res.status(404).json({ error: 'Shop wanting request not found' });
 
   const { status, ownerNote } = req.body || {};
@@ -134,31 +133,29 @@ router.patch('/shop-requests/:id', authenticate, requireRole('owner'), (req, res
       ? status
       : existing.status;
 
-  db.prepare('UPDATE staff_shop_requests SET status = ?, owner_note = ?, updated_at = ? WHERE id = ?').run(
+  await runSql('UPDATE staff_shop_requests SET status = ?, owner_note = ?, updated_at = ? WHERE id = ?', [
     nextStatus,
     ownerNote !== undefined ? String(ownerNote).trim() : existing.owner_note,
     new Date().toISOString(),
-    id
-  );
+    id,
+  ]);
 
   broadcastSync('staff_requests', 'updated', { id });
   res.json({ updated: true, status: nextStatus });
-});
+}));
 
-// --- Staff Attendance ---
 // GET /api/staff/attendance
-// - Owner: sees all staff for selected date (?date=YYYY-MM-DD) or history (?month=YYYY-MM&staffId=...)
-// - Staff: sees ONLY their own attendance for selected date or month!
-router.get('/attendance', authenticate, requireRole('owner', 'staff'), (req, res) => {
+router.get('/attendance', authenticate, requireRole('owner', 'staff'), asyncHandler(async (req, res) => {
   const date = req.query.date ? String(req.query.date).slice(0, 10) : null;
   const month = req.query.month ? String(req.query.month).slice(0, 7) : null;
   const staffIdParam = req.query.staffId ? String(req.query.staffId) : null;
 
   if (req.user.role === 'staff') {
     if (date) {
-      const record = db
-        .prepare('SELECT * FROM staff_attendance WHERE staff_id = ? AND attendance_date = ?')
-        .get(req.user.id, date);
+      const record = await queryOne(
+        'SELECT * FROM staff_attendance WHERE staff_id = ? AND attendance_date = ?',
+        [req.user.id, date]
+      );
       return res.json({
         date,
         record: record
@@ -181,7 +178,7 @@ router.get('/attendance', authenticate, requireRole('owner', 'staff'), (req, res
       params.push(month);
     }
     sql += ' ORDER BY attendance_date DESC LIMIT 60';
-    const records = db.prepare(sql).all(...params);
+    const records = await queryAll(sql, params);
     return res.json({
       records: records.map((r) => ({
         id: r.id,
@@ -194,15 +191,12 @@ router.get('/attendance', authenticate, requireRole('owner', 'staff'), (req, res
     });
   }
 
-  // Owner view
-  const staffMembers = db
-    .prepare("SELECT id, user_code, name, phone, is_active FROM users WHERE role = 'staff' ORDER BY user_code ASC")
-    .all();
+  const staffMembers = await queryAll(
+    "SELECT id, user_code, name, phone, is_active FROM users WHERE role = 'staff' ORDER BY user_code ASC"
+  );
 
   if (date) {
-    const dayRecords = db
-      .prepare('SELECT * FROM staff_attendance WHERE attendance_date = ?')
-      .all(date);
+    const dayRecords = await queryAll('SELECT * FROM staff_attendance WHERE attendance_date = ?', [date]);
     const map = new Map(dayRecords.map((r) => [r.staff_id, r]));
     return res.json({
       date,
@@ -238,7 +232,7 @@ router.get('/attendance', authenticate, requireRole('owner', 'staff'), (req, res
     params.push(month);
   }
   sql += ' ORDER BY a.attendance_date DESC LIMIT 200';
-  const rows = db.prepare(sql).all(...params);
+  const rows = await queryAll(sql, params);
   res.json({
     staffMembers: staffMembers.map((s) => ({
       id: s.id,
@@ -257,10 +251,10 @@ router.get('/attendance', authenticate, requireRole('owner', 'staff'), (req, res
       updatedAt: r.updated_at,
     })),
   });
-});
+}));
 
-// POST /api/staff/attendance (Owner only) - End-of-day Present / Absent marking
-router.post('/attendance', authenticate, requireRole('owner'), (req, res) => {
+// POST /api/staff/attendance
+router.post('/attendance', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { attendanceDate, entries, staffId, status, note } = req.body || {};
   const targetDate = String(attendanceDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
 
@@ -275,38 +269,35 @@ router.post('/attendance', authenticate, requireRole('owner'), (req, res) => {
   }
 
   const now = new Date().toISOString();
-  const upsert = db.prepare(`
-    INSERT INTO staff_attendance (id, staff_id, attendance_date, status, note, marked_by, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(staff_id, attendance_date) DO UPDATE SET
-      status = excluded.status,
-      note = excluded.note,
-      marked_by = excluded.marked_by,
-      updated_at = excluded.updated_at
-  `);
-
-  db.exec('BEGIN');
-  try {
-    for (const entry of list) {
-      if (!entry.staffId || !['present', 'absent'].includes(entry.status)) continue;
-      upsert.run(
+  const statements = [];
+  for (const entry of list) {
+    if (!entry.staffId || !['present', 'absent'].includes(entry.status)) continue;
+    statements.push({
+      sql: `INSERT INTO staff_attendance (id, staff_id, attendance_date, status, note, marked_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(staff_id, attendance_date) DO UPDATE SET
+              status = excluded.status,
+              note = excluded.note,
+              marked_by = excluded.marked_by,
+              updated_at = excluded.updated_at`,
+      args: [
         makeId('ATT'),
         entry.staffId,
         targetDate,
         entry.status,
         String(entry.note || '').trim(),
         req.user.id,
-        now
-      );
-    }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
+        now,
+      ],
+    });
+  }
+
+  if (statements.length > 0) {
+    await batchSql(statements);
   }
 
   broadcastSync('attendance', 'updated', { id: targetDate });
   res.json({ saved: true, date: targetDate });
-});
+}));
 
 module.exports = router;

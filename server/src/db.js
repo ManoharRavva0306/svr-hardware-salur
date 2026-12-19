@@ -1,231 +1,255 @@
 const path = require('path');
 const fs = require('fs');
-const { DatabaseSync } = require('node:sqlite');
+const { createClient } = require('@libsql/client');
 const bcrypt = require('bcryptjs');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DB_PATH = process.env.SVR_DB_PATH || path.join(DATA_DIR, 'svr_hardware.sqlite');
-const DB_DIR = path.dirname(DB_PATH);
-if (!fs.existsSync(DB_DIR)) {
-  fs.mkdirSync(DB_DIR, { recursive: true });
+
+const useRemoteTurso = Boolean(process.env.TURSO_DATABASE_URL);
+if (!useRemoteTurso) {
+  const dbDir = path.dirname(DB_PATH);
+  if (!fs.existsSync(dbDir)) {
+    fs.mkdirSync(dbDir, { recursive: true });
+  }
 }
 
-const db = new DatabaseSync(DB_PATH);
+const client = createClient(
+  useRemoteTurso
+    ? {
+        url: process.env.TURSO_DATABASE_URL,
+        authToken: process.env.TURSO_AUTH_TOKEN,
+      }
+    : {
+        url: `file:${DB_PATH.replace(/\\/g, '/')}`,
+      }
+);
 
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-`);
-
-function initSchema() {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      user_code TEXT UNIQUE NOT NULL,
-      name TEXT NOT NULL,
-      role TEXT NOT NULL CHECK(role IN ('owner', 'staff', 'customer')),
-      customer_type TEXT DEFAULT '',
-      phone TEXT NOT NULL,
-      address TEXT DEFAULT '',
-      notes TEXT DEFAULT '',
-      password_hash TEXT NOT NULL,
-      must_change_password INTEGER DEFAULT 1,
-      is_active INTEGER DEFAULT 1,
-      preferred_lang TEXT DEFAULT 'en',
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
-    CREATE INDEX IF NOT EXISTS idx_users_type ON users(customer_type);
-    CREATE INDEX IF NOT EXISTS idx_users_code ON users(user_code);
-
-    CREATE TABLE IF NOT EXISTS otp_requests (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      user_code TEXT NOT NULL,
-      phone TEXT NOT NULL,
-      otp_hash TEXT NOT NULL,
-      otp_preview TEXT DEFAULT '',
-      purpose TEXT NOT NULL DEFAULT 'password_change',
-      delivery_channel TEXT NOT NULL DEFAULT 'owner_relay',
-      delivery_status TEXT NOT NULL DEFAULT 'pending',
-      delivery_detail TEXT DEFAULT '',
-      expires_at TEXT NOT NULL,
-      attempts INTEGER DEFAULT 0,
-      verified INTEGER DEFAULT 0,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS categories (
-      id TEXT PRIMARY KEY,
-      slug TEXT UNIQUE NOT NULL,
-      name_en TEXT NOT NULL,
-      name_te TEXT NOT NULL,
-      description_en TEXT DEFAULT '',
-      description_te TEXT DEFAULT '',
-      icon TEXT DEFAULT 'Package',
-      pricing_mode TEXT NOT NULL DEFAULT 'unit' CHECK(pricing_mode IN ('weight_kg', 'unit_and_kg', 'size_variants', 'unit')),
-      field_schema_json TEXT NOT NULL DEFAULT '{}',
-      sort_order INTEGER DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS products (
-      id TEXT PRIMARY KEY,
-      category_id TEXT NOT NULL,
-      name_en TEXT NOT NULL,
-      name_te TEXT NOT NULL,
-      brand TEXT DEFAULT '',
-      sku TEXT DEFAULT '',
-      description_en TEXT DEFAULT '',
-      description_te TEXT DEFAULT '',
-      pricing_mode TEXT NOT NULL DEFAULT 'unit' CHECK(pricing_mode IN ('weight_kg', 'unit_and_kg', 'size_variants', 'unit')),
-      unit_label TEXT DEFAULT 'Piece',
-      base_price REAL DEFAULT 0,
-      per_kg_price REAL DEFAULT 0,
-      default_weight_kg REAL DEFAULT 0,
-      variants_json TEXT NOT NULL DEFAULT '[]',
-      specs_json TEXT NOT NULL DEFAULT '{}',
-      image_url TEXT DEFAULT '',
-      is_featured INTEGER DEFAULT 0,
-      in_stock INTEGER DEFAULT 1,
-      stock_qty REAL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE RESTRICT
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_products_cat ON products(category_id);
-
-    CREATE TABLE IF NOT EXISTS bills (
-      id TEXT PRIMARY KEY,
-      bill_number TEXT UNIQUE NOT NULL,
-      customer_id TEXT NOT NULL,
-      bill_type TEXT NOT NULL CHECK(bill_type IN ('auto_bill', 'manual_credit', 'payment')),
-      total_amount REAL NOT NULL,
-      paid_amount REAL DEFAULT 0,
-      credit_added REAL NOT NULL,
-      payment_mode TEXT NOT NULL DEFAULT 'credit' CHECK(payment_mode IN ('credit', 'cash', 'upi', 'partial')),
-      person_who_took TEXT DEFAULT '',
-      description TEXT DEFAULT '',
-      bill_date TEXT NOT NULL,
-      created_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE,
-      FOREIGN KEY (created_by) REFERENCES users(id)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_bills_customer ON bills(customer_id);
-    CREATE INDEX IF NOT EXISTS idx_bills_date ON bills(bill_date);
-
-    CREATE TABLE IF NOT EXISTS bill_items (
-      id TEXT PRIMARY KEY,
-      bill_id TEXT NOT NULL,
-      product_id TEXT,
-      product_name TEXT NOT NULL,
-      category_name TEXT DEFAULT '',
-      variant_label TEXT DEFAULT '',
-      weight_kg REAL DEFAULT 0,
-      quantity REAL DEFAULT 1,
-      unit_price REAL DEFAULT 0,
-      per_kg_price REAL DEFAULT 0,
-      line_total REAL NOT NULL,
-      pricing_note TEXT DEFAULT '',
-      FOREIGN KEY (bill_id) REFERENCES bills(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS product_requests (
-      id TEXT PRIMARY KEY,
-      request_code TEXT UNIQUE NOT NULL,
-      customer_id TEXT NOT NULL,
-      category_id TEXT,
-      category_name TEXT NOT NULL,
-      product_id TEXT,
-      product_name TEXT NOT NULL,
-      variant_or_spec TEXT DEFAULT '',
-      quantity TEXT NOT NULL,
-      needed_by_date TEXT DEFAULT '',
-      notes TEXT DEFAULT '',
-      image_urls_json TEXT NOT NULL DEFAULT '[]',
-      status TEXT NOT NULL DEFAULT 'ordered' CHECK(status IN ('ordered', 'arriving', 'received', 'dispatched')),
-      expected_arrival_date TEXT DEFAULT '',
-      transport_details TEXT DEFAULT '',
-      updated_by TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_requests_customer ON product_requests(customer_id);
-    CREATE INDEX IF NOT EXISTS idx_requests_status ON product_requests(status);
-
-    CREATE TABLE IF NOT EXISTS staff_shop_requests (
-      id TEXT PRIMARY KEY,
-      request_code TEXT UNIQUE NOT NULL,
-      staff_id TEXT NOT NULL,
-      category_name TEXT NOT NULL,
-      product_name TEXT NOT NULL,
-      quantity TEXT NOT NULL,
-      urgency TEXT NOT NULL DEFAULT 'normal' CHECK(urgency IN ('normal', 'urgent')),
-      notes TEXT DEFAULT '',
-      image_url TEXT DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'acknowledged', 'ordered_for_shop', 'stocked')),
-      owner_note TEXT DEFAULT '',
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      FOREIGN KEY (staff_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS staff_attendance (
-      id TEXT PRIMARY KEY,
-      staff_id TEXT NOT NULL,
-      attendance_date TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('present', 'absent')),
-      note TEXT DEFAULT '',
-      marked_by TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(staff_id, attendance_date),
-      FOREIGN KEY (staff_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS announcements (
-      id TEXT PRIMARY KEY,
-      title_en TEXT NOT NULL,
-      title_te TEXT DEFAULT '',
-      message_en TEXT NOT NULL,
-      message_te TEXT DEFAULT '',
-      audience_type TEXT NOT NULL DEFAULT 'all' CHECK(audience_type IN ('all', 'customers', 'staff', 'specific_users')),
-      priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('normal', 'important')),
-      created_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (created_by) REFERENCES users(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS announcement_targets (
-      announcement_id TEXT NOT NULL,
-      user_id TEXT NOT NULL,
-      PRIMARY KEY (announcement_id, user_id),
-      FOREIGN KEY (announcement_id) REFERENCES announcements(id) ON DELETE CASCADE,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS shop_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-  `);
+async function queryAll(sql, args = []) {
+  const res = await client.execute({ sql, args });
+  return res.rows;
 }
 
-function seedIfEmpty() {
-  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM users').get();
-  if (countRow && countRow.cnt > 0) return;
+async function queryOne(sql, args = []) {
+  const res = await client.execute({ sql, args });
+  return res.rows[0] || null;
+}
+
+async function runSql(sql, args = []) {
+  return client.execute({ sql, args });
+}
+
+async function batchSql(statements) {
+  return client.batch(statements, 'write');
+}
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    user_code TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('owner', 'staff', 'customer')),
+    customer_type TEXT DEFAULT '',
+    phone TEXT NOT NULL,
+    address TEXT DEFAULT '',
+    notes TEXT DEFAULT '',
+    password_hash TEXT NOT NULL,
+    must_change_password INTEGER DEFAULT 1,
+    is_active INTEGER DEFAULT 1,
+    preferred_lang TEXT DEFAULT 'en',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)`,
+  `CREATE INDEX IF NOT EXISTS idx_users_type ON users(customer_type)`,
+  `CREATE INDEX IF NOT EXISTS idx_users_code ON users(user_code)`,
+  `CREATE TABLE IF NOT EXISTS otp_requests (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    user_code TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    otp_hash TEXT NOT NULL,
+    otp_preview TEXT DEFAULT '',
+    purpose TEXT NOT NULL DEFAULT 'password_change',
+    delivery_channel TEXT NOT NULL DEFAULT 'owner_relay',
+    delivery_status TEXT NOT NULL DEFAULT 'pending',
+    delivery_detail TEXT DEFAULT '',
+    expires_at TEXT NOT NULL,
+    attempts INTEGER DEFAULT 0,
+    verified INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS categories (
+    id TEXT PRIMARY KEY,
+    slug TEXT UNIQUE NOT NULL,
+    name_en TEXT NOT NULL,
+    name_te TEXT NOT NULL,
+    description_en TEXT DEFAULT '',
+    description_te TEXT DEFAULT '',
+    icon TEXT DEFAULT 'Package',
+    pricing_mode TEXT NOT NULL DEFAULT 'unit' CHECK(pricing_mode IN ('weight_kg', 'unit_and_kg', 'size_variants', 'unit')),
+    field_schema_json TEXT NOT NULL DEFAULT '{}',
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS products (
+    id TEXT PRIMARY KEY,
+    category_id TEXT NOT NULL,
+    name_en TEXT NOT NULL,
+    name_te TEXT NOT NULL,
+    brand TEXT DEFAULT '',
+    sku TEXT DEFAULT '',
+    description_en TEXT DEFAULT '',
+    description_te TEXT DEFAULT '',
+    pricing_mode TEXT NOT NULL DEFAULT 'unit' CHECK(pricing_mode IN ('weight_kg', 'unit_and_kg', 'size_variants', 'unit')),
+    unit_label TEXT DEFAULT 'Piece',
+    base_price REAL DEFAULT 0,
+    per_kg_price REAL DEFAULT 0,
+    default_weight_kg REAL DEFAULT 0,
+    variants_json TEXT NOT NULL DEFAULT '[]',
+    specs_json TEXT NOT NULL DEFAULT '{}',
+    image_url TEXT DEFAULT '',
+    is_featured INTEGER DEFAULT 0,
+    in_stock INTEGER DEFAULT 1,
+    stock_qty REAL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE RESTRICT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_products_cat ON products(category_id)`,
+  `CREATE TABLE IF NOT EXISTS bills (
+    id TEXT PRIMARY KEY,
+    bill_number TEXT UNIQUE NOT NULL,
+    customer_id TEXT NOT NULL,
+    bill_type TEXT NOT NULL CHECK(bill_type IN ('auto_bill', 'manual_credit', 'payment')),
+    total_amount REAL NOT NULL,
+    paid_amount REAL DEFAULT 0,
+    credit_added REAL NOT NULL,
+    payment_mode TEXT NOT NULL DEFAULT 'credit' CHECK(payment_mode IN ('credit', 'cash', 'upi', 'partial')),
+    person_who_took TEXT DEFAULT '',
+    description TEXT DEFAULT '',
+    bill_date TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (created_by) REFERENCES users(id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_bills_customer ON bills(customer_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_bills_date ON bills(bill_date)`,
+  `CREATE TABLE IF NOT EXISTS bill_items (
+    id TEXT PRIMARY KEY,
+    bill_id TEXT NOT NULL,
+    product_id TEXT,
+    product_name TEXT NOT NULL,
+    category_name TEXT DEFAULT '',
+    variant_label TEXT DEFAULT '',
+    weight_kg REAL DEFAULT 0,
+    quantity REAL DEFAULT 1,
+    unit_price REAL DEFAULT 0,
+    per_kg_price REAL DEFAULT 0,
+    line_total REAL NOT NULL,
+    pricing_note TEXT DEFAULT '',
+    FOREIGN KEY (bill_id) REFERENCES bills(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS product_requests (
+    id TEXT PRIMARY KEY,
+    request_code TEXT UNIQUE NOT NULL,
+    customer_id TEXT NOT NULL,
+    category_id TEXT,
+    category_name TEXT NOT NULL,
+    product_id TEXT,
+    product_name TEXT NOT NULL,
+    variant_or_spec TEXT DEFAULT '',
+    quantity TEXT NOT NULL,
+    needed_by_date TEXT DEFAULT '',
+    notes TEXT DEFAULT '',
+    image_urls_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'ordered' CHECK(status IN ('ordered', 'arriving', 'received', 'dispatched')),
+    expected_arrival_date TEXT DEFAULT '',
+    transport_details TEXT DEFAULT '',
+    updated_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_requests_customer ON product_requests(customer_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_requests_status ON product_requests(status)`,
+  `CREATE TABLE IF NOT EXISTS staff_shop_requests (
+    id TEXT PRIMARY KEY,
+    request_code TEXT UNIQUE NOT NULL,
+    staff_id TEXT NOT NULL,
+    category_name TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    quantity TEXT NOT NULL,
+    urgency TEXT NOT NULL DEFAULT 'normal' CHECK(urgency IN ('normal', 'urgent')),
+    notes TEXT DEFAULT '',
+    image_url TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'acknowledged', 'ordered_for_shop', 'stocked')),
+    owner_note TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (staff_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS staff_attendance (
+    id TEXT PRIMARY KEY,
+    staff_id TEXT NOT NULL,
+    attendance_date TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('present', 'absent')),
+    note TEXT DEFAULT '',
+    marked_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(staff_id, attendance_date),
+    FOREIGN KEY (staff_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS announcements (
+    id TEXT PRIMARY KEY,
+    title_en TEXT NOT NULL,
+    title_te TEXT DEFAULT '',
+    message_en TEXT NOT NULL,
+    message_te TEXT DEFAULT '',
+    audience_type TEXT NOT NULL DEFAULT 'all' CHECK(audience_type IN ('all', 'customers', 'staff', 'specific_users')),
+    priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('normal', 'important')),
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (created_by) REFERENCES users(id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS announcement_targets (
+    announcement_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY (announcement_id, user_id),
+    FOREIGN KEY (announcement_id) REFERENCES announcements(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS shop_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS uploaded_files (
+    filename TEXT PRIMARY KEY,
+    mime_type TEXT NOT NULL,
+    data_base64 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+];
+
+async function initSchema() {
+  if (!useRemoteTurso) {
+    await runSql('PRAGMA journal_mode = WAL');
+  }
+  await runSql('PRAGMA foreign_keys = ON');
+  for (const stmt of SCHEMA_STATEMENTS) {
+    await runSql(stmt);
+  }
+}
+
+async function seedIfEmpty() {
+  const countRow = await queryOne('SELECT COUNT(*) AS cnt FROM users');
+  if (countRow && Number(countRow.cnt) > 0) return;
 
   const now = new Date().toISOString();
+  const statements = [];
 
-  // Shop settings (defaulting to owner_only portal access as requested)
-  const insertSetting = db.prepare('INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)');
   const settings = {
     shop_name_en: 'Sri Venkata Ramana Hardware and Plastic Ropes',
     shop_name_te: 'శ్రీ వెంకటరమణ హార్డ్‌వేర్ & ప్లాస్టిక్ రోప్స్',
@@ -242,36 +266,31 @@ function seedIfEmpty() {
     access_mode: 'owner_only',
   };
   for (const [k, v] of Object.entries(settings)) {
-    insertSetting.run(k, v);
+    statements.push({
+      sql: 'INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)',
+      args: [k, v],
+    });
   }
 
-  // ONLY the Owner account is seeded (no demo staff or customer accounts)
-  const insertUser = db.prepare(`
-    INSERT INTO users (id, user_code, name, role, customer_type, phone, address, notes, password_hash, must_change_password, is_active, preferred_lang, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'en', ?, ?)
-  `);
-
   const ownerId = 'USR-OWNER1';
-  insertUser.run(
-    ownerId,
-    'VRRLMJ',
-    'Sri Venkata Ramana (Owner)',
-    'owner',
-    'Owner',
-    '9381154509',
-    'Opp to Shivaji Statue, Pedda Bazar, Salur - 535591',
-    'Primary Shop Owner Account',
-    bcrypt.hashSync('Junnu#2006', 10),
-    0,
-    now,
-    now
-  );
-
-  // Categories showcasing the shop's real inventory
-  const insertCat = db.prepare(`
-    INSERT INTO categories (id, slug, name_en, name_te, description_en, description_te, icon, pricing_mode, field_schema_json, sort_order, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  statements.push({
+    sql: `INSERT INTO users (id, user_code, name, role, customer_type, phone, address, notes, password_hash, must_change_password, is_active, preferred_lang, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'en', ?, ?)`,
+    args: [
+      ownerId,
+      'VRRLMJ',
+      'Sri Venkata Ramana (Owner)',
+      'owner',
+      'Owner',
+      '9381154509',
+      'Opp to Shivaji Statue, Pedda Bazar, Salur - 535591',
+      'Primary Shop Owner Account',
+      bcrypt.hashSync('Junnu#2006', 10),
+      0,
+      now,
+      now,
+    ],
+  });
 
   const cats = [
     {
@@ -340,14 +359,12 @@ function seedIfEmpty() {
   ];
 
   for (const c of cats) {
-    insertCat.run(c.id, c.slug, c.name_en, c.name_te, c.description_en, c.description_te, c.icon, c.pricing_mode, c.field_schema_json, c.sort_order, now);
+    statements.push({
+      sql: `INSERT INTO categories (id, slug, name_en, name_te, description_en, description_te, icon, pricing_mode, field_schema_json, sort_order, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [c.id, c.slug, c.name_en, c.name_te, c.description_en, c.description_te, c.icon, c.pricing_mode, c.field_schema_json, c.sort_order, now],
+    });
   }
-
-  // Real shop catalog products (covering every product category on the logo)
-  const insertProd = db.prepare(`
-    INSERT INTO products (id, category_id, name_en, name_te, brand, sku, description_en, description_te, pricing_mode, unit_label, base_price, per_kg_price, default_weight_kg, variants_json, specs_json, image_url, is_featured, in_stock, stock_qty, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 1, ?, ?, ?)
-  `);
 
   const products = [
     {
@@ -540,30 +557,47 @@ function seedIfEmpty() {
   ];
 
   for (const p of products) {
-    insertProd.run(
-      p.id, p.category_id, p.name_en, p.name_te, p.brand, p.sku,
-      p.description_en, p.description_te, p.pricing_mode, p.unit_label,
-      p.base_price, p.per_kg_price, p.default_weight_kg, p.variants_json,
-      p.specs_json, p.is_featured, p.stock_qty, now, now
-    );
+    statements.push({
+      sql: `INSERT INTO products (id, category_id, name_en, name_te, brand, sku, description_en, description_te, pricing_mode, unit_label, base_price, per_kg_price, default_weight_kg, variants_json, specs_json, image_url, is_featured, in_stock, stock_qty, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 1, ?, ?, ?)`,
+      args: [
+        p.id, p.category_id, p.name_en, p.name_te, p.brand, p.sku,
+        p.description_en, p.description_te, p.pricing_mode, p.unit_label,
+        p.base_price, p.per_kg_price, p.default_weight_kg, p.variants_json,
+        p.specs_json, p.is_featured, p.stock_qty, now, now,
+      ],
+    });
   }
 
-  // Single common storefront announcement
-  db.prepare(`
-    INSERT INTO announcements (id, title_en, title_te, message_en, message_te, audience_type, priority, created_by, created_at)
-    VALUES (?, ?, ?, ?, ?, 'all', 'important', ?, ?)
-  `).run(
-    'ANN-WELCOME',
-    'Welcome to Sri Venkata Ramana Hardware & Plastic Ropes!',
-    'శ్రీ వెంకటరమణ హార్డ్‌వేర్ & ప్లాస్టిక్ రోప్స్ కు స్వాగతం!',
-    'All PP/Plastic Ropes, Agro Shade Nets, Doors, Plywood, Paints, Birla White, MYK Laticrete, Sheenlac, Linkmesh & Weldmesh are available. Message us directly on WhatsApp for rates and stock availability!',
-    'PP ప్లాస్టిక్ తాళ్లు, షేడ్ నెట్స్, డోర్లు, ప్లైవుడ్, పెయింట్స్, బిర్లా వైట్, లింక్‌మెష్ & వెల్డ్‌మెష్ అన్నీ అందుబాటులో ఉన్నాయి. ధరలు & ఆర్డర్ల కోసం నేరుగా WhatsApp చేయండి!',
-    ownerId,
-    now
-  );
+  statements.push({
+    sql: `INSERT INTO announcements (id, title_en, title_te, message_en, message_te, audience_type, priority, created_by, created_at)
+          VALUES (?, ?, ?, ?, ?, 'all', 'important', ?, ?)`,
+    args: [
+      'ANN-WELCOME',
+      'Welcome to Sri Venkata Ramana Hardware & Plastic Ropes!',
+      'శ్రీ వెంకటరమణ హార్డ్‌వేర్ & ప్లాస్టిక్ రోప్స్ కు స్వాగతం!',
+      'All PP/Plastic Ropes, Agro Shade Nets, Doors, Plywood, Paints, Birla White, MYK Laticrete, Sheenlac, Linkmesh & Weldmesh are available. Message us directly on WhatsApp for rates and stock availability!',
+      'PP ప్లాస్టిక్ తాళ్లు, షేడ్ నెట్స్, డోర్లు, ప్లైవుడ్, పెయింట్స్, బిర్లా వైట్, లింక్‌మెష్ & వెల్డ్‌మెష్ అన్నీ అందుబాటులో ఉన్నాయి. ధరలు & ఆర్డర్ల కోసం నేరుగా WhatsApp చేయండి!',
+      ownerId,
+      now,
+    ],
+  });
+
+  await batchSql(statements);
 }
 
-initSchema();
-seedIfEmpty();
+async function initDb() {
+  await initSchema();
+  await seedIfEmpty();
+}
 
-module.exports = { db, DB_PATH };
+module.exports = {
+  client,
+  DB_PATH,
+  useRemoteTurso,
+  queryAll,
+  queryOne,
+  runSql,
+  batchSql,
+  initDb,
+};

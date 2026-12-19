@@ -189,7 +189,19 @@ async function runTests() {
     assert.equal(autoBill.status, 201);
     assert.ok(autoBill.data.whatsappUpdate.whatsappUrl.includes('wa.me/919876543210'));
 
-    // 8. Order Request + Staff Update -> WhatsApp notification + WebSocket sync
+    // 8. DB-backed image upload + Order Request + Staff Update -> WhatsApp notification + WebSocket sync
+    const tinyPng = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex'
+    );
+    const form = new FormData();
+    form.append('images', new Blob([tinyPng], { type: 'image/png' }), 'sample.png');
+    const upRes = await req('POST', '/api/requests/upload', form, custToken);
+    assert.equal(upRes.status, 200);
+    assert.equal(upRes.data.urls.length, 1);
+    const imgResp = await fetch(`${BASE_URL}${upRes.data.urls[0]}`);
+    assert.equal(imgResp.status, 200);
+
     const reqCreate = await req(
       'POST',
       '/api/requests',
@@ -197,6 +209,7 @@ async function runTests() {
         categoryName: 'Custom Hinges',
         productName: 'Brass Door Hinges',
         quantity: '10 Pairs',
+        imageUrls: upRes.data.urls,
       },
       custToken
     );

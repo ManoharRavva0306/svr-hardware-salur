@@ -1,5 +1,5 @@
 const jwt = require('jsonwebtoken');
-const { db } = require('../db');
+const { queryOne } = require('../db');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'svr-hardware-dev-secret-key';
 
@@ -34,7 +34,11 @@ function sanitizeUser(row) {
   };
 }
 
-function authenticate(req, res, next) {
+function asyncHandler(fn) {
+  return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+}
+
+async function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
   if (!token) {
@@ -42,7 +46,7 @@ function authenticate(req, res, next) {
   }
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    const user = db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1').get(decoded.id);
+    const user = await queryOne('SELECT * FROM users WHERE id = ? AND is_active = 1', [decoded.id]);
     if (!user) {
       return res.status(401).json({ error: 'Account inactive or not found' });
     }
@@ -53,13 +57,13 @@ function authenticate(req, res, next) {
   }
 }
 
-function optionalAuth(req, _res, next) {
+async function optionalAuth(req, _res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
   if (token) {
     try {
       const decoded = jwt.verify(token, JWT_SECRET);
-      const user = db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1').get(decoded.id);
+      const user = await queryOne('SELECT * FROM users WHERE id = ? AND is_active = 1', [decoded.id]);
       if (user) req.user = user;
     } catch {
       // ignore invalid optional token
@@ -80,6 +84,7 @@ function requireRole(...allowedRoles) {
 module.exports = {
   signToken,
   sanitizeUser,
+  asyncHandler,
   authenticate,
   optionalAuth,
   requireRole,

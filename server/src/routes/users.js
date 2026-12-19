@@ -1,7 +1,7 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
-const { db } = require('../db');
-const { authenticate, requireRole, sanitizeUser } = require('../middleware/auth');
+const { queryAll, queryOne, runSql } = require('../db');
+const { asyncHandler, authenticate, requireRole, sanitizeUser } = require('../middleware/auth');
 const { generateRandomPassword, makeId } = require('../utils/security');
 const { buildWhatsAppShareUrl } = require('../services/whatsappOtp');
 const { broadcastSync } = require('../services/syncHub');
@@ -19,11 +19,9 @@ const STANDARD_CUSTOMER_TYPES = [
   'Wholesale',
 ];
 
-function generateNextUserCode(role) {
+async function generateNextUserCode(role) {
   const prefix = role === 'staff' ? 'SVR-S' : role === 'owner' ? 'SVR-A' : 'SVR-C';
-  const rows = db
-    .prepare('SELECT user_code FROM users WHERE user_code LIKE ?')
-    .all(`${prefix}%`);
+  const rows = await queryAll('SELECT user_code FROM users WHERE user_code LIKE ?', [`${prefix}%`]);
   let maxNum = 0;
   for (const r of rows) {
     const match = r.user_code.match(/(\d+)$/);
@@ -36,19 +34,17 @@ function generateNextUserCode(role) {
 }
 
 // GET /api/users/customer-types (Owner only)
-router.get('/customer-types', authenticate, requireRole('owner'), (req, res) => {
-  const rows = db
-    .prepare("SELECT DISTINCT customer_type FROM users WHERE role = 'customer' AND customer_type != ''")
-    .all();
+router.get('/customer-types', authenticate, requireRole('owner'), asyncHandler(async (_req, res) => {
+  const rows = await queryAll("SELECT DISTINCT customer_type FROM users WHERE role = 'customer' AND customer_type != ''");
   const merged = new Set(STANDARD_CUSTOMER_TYPES);
   for (const r of rows) {
     if (r.customer_type) merged.add(r.customer_type);
   }
   res.json({ types: Array.from(merged) });
-});
+}));
 
-// GET /api/users/lookup (Owner only) - quick lookup for billing / announcements
-router.get('/lookup', authenticate, requireRole('owner'), (req, res) => {
+// GET /api/users/lookup (Owner only)
+router.get('/lookup', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const q = String(req.query.q || '').trim().toLowerCase();
   const role = req.query.role ? String(req.query.role) : null;
   let sql = 'SELECT id, user_code, name, role, customer_type, phone FROM users WHERE is_active = 1';
@@ -63,7 +59,7 @@ router.get('/lookup', authenticate, requireRole('owner'), (req, res) => {
     params.push(pat, pat, pat, pat);
   }
   sql += ' ORDER BY user_code ASC LIMIT 40';
-  const rows = db.prepare(sql).all(...params);
+  const rows = await queryAll(sql, params);
   res.json({
     users: rows.map((r) => ({
       id: r.id,
@@ -74,10 +70,10 @@ router.get('/lookup', authenticate, requireRole('owner'), (req, res) => {
       phone: r.phone,
     })),
   });
-});
+}));
 
-// GET /api/users (Owner only) - full list with credit balances for customers
-router.get('/', authenticate, requireRole('owner'), (req, res) => {
+// GET /api/users (Owner only)
+router.get('/', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { role, customerType, q } = req.query;
   let sql = 'SELECT * FROM users WHERE 1=1';
   const params = [];
@@ -97,11 +93,9 @@ router.get('/', authenticate, requireRole('owner'), (req, res) => {
   }
 
   sql += ' ORDER BY created_at DESC';
-  const users = db.prepare(sql).all(...params);
-
-  // Aggregate billing summary per customer (Owner only)
-  const balanceRows = db
-    .prepare(`
+  const [users, balanceRows] = await Promise.all([
+    queryAll(sql, params),
+    queryAll(`
       SELECT
         customer_id,
         COALESCE(SUM(credit_added), 0) AS credit_balance,
@@ -111,8 +105,8 @@ router.get('/', authenticate, requireRole('owner'), (req, res) => {
         MAX(bill_date) AS last_bill_date
       FROM bills
       GROUP BY customer_id
-    `)
-    .all();
+    `),
+  ]);
 
   const balanceMap = new Map();
   for (const b of balanceRows) {
@@ -133,10 +127,10 @@ router.get('/', authenticate, requireRole('owner'), (req, res) => {
   });
 
   res.json({ users: enriched });
-});
+}));
 
-// POST /api/users (Owner only) - create customer or staff with random generated password
-router.post('/', authenticate, requireRole('owner'), (req, res) => {
+// POST /api/users (Owner only)
+router.post('/', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { name, role, customerType, phone, address, notes, userCode, password, originUrl } = req.body || {};
 
   if (!name || !phone || !role) {
@@ -146,8 +140,8 @@ router.post('/', authenticate, requireRole('owner'), (req, res) => {
     return res.status(400).json({ error: 'Role must be customer or staff' });
   }
 
-  const finalCode = userCode ? String(userCode).trim().toUpperCase() : generateNextUserCode(role);
-  const existing = db.prepare('SELECT id FROM users WHERE UPPER(user_code) = ?').get(finalCode);
+  const finalCode = userCode ? String(userCode).trim().toUpperCase() : await generateNextUserCode(role);
+  const existing = await queryOne('SELECT id FROM users WHERE UPPER(user_code) = ?', [finalCode]);
   if (existing) {
     return res.status(409).json({ error: `User ID "${finalCode}" already exists` });
   }
@@ -158,27 +152,27 @@ router.post('/', authenticate, requireRole('owner'), (req, res) => {
   const id = makeId(role === 'staff' ? 'USR-STF' : 'USR-CUS');
   const finalType = role === 'staff' ? 'Staff' : (customerType ? String(customerType).trim() : 'Customer');
 
-  db.prepare(`
-    INSERT INTO users (id, user_code, name, role, customer_type, phone, address, notes, password_hash, must_change_password, is_active, preferred_lang, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 'en', ?, ?)
-  `).run(
-    id,
-    finalCode,
-    String(name).trim(),
-    role,
-    finalType,
-    String(phone).trim(),
-    String(address || '').trim(),
-    String(notes || '').trim(),
-    passwordHash,
-    now,
-    now
+  await runSql(
+    `INSERT INTO users (id, user_code, name, role, customer_type, phone, address, notes, password_hash, must_change_password, is_active, preferred_lang, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 'en', ?, ?)`,
+    [
+      id,
+      finalCode,
+      String(name).trim(),
+      role,
+      finalType,
+      String(phone).trim(),
+      String(address || '').trim(),
+      String(notes || '').trim(),
+      passwordHash,
+      now,
+      now,
+    ]
   );
 
-  const created = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
-  const shopName =
-    db.prepare("SELECT value FROM shop_settings WHERE key = 'shop_name_en'").get()?.value ||
-    'Sri Venkata Ramana Hardware and Plastic Ropes';
+  const created = await queryOne('SELECT * FROM users WHERE id = ?', [id]);
+  const shopRow = await queryOne("SELECT value FROM shop_settings WHERE key = 'shop_name_en'");
+  const shopName = shopRow?.value || 'Sri Venkata Ramana Hardware and Plastic Ropes';
 
   const shareText =
     `Welcome to ${shopName}!\n` +
@@ -201,12 +195,12 @@ router.post('/', authenticate, requireRole('owner'), (req, res) => {
       shareText,
     },
   });
-});
+}));
 
 // PATCH /api/users/:id (Owner only)
-router.patch('/:id', authenticate, requireRole('owner'), (req, res) => {
+router.patch('/:id', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  const user = await queryOne('SELECT * FROM users WHERE id = ?', [id]);
   if (!user) {
     return res.status(404).json({ error: 'User not found' });
   }
@@ -214,8 +208,8 @@ router.patch('/:id', authenticate, requireRole('owner'), (req, res) => {
   const { name, customerType, phone, address, notes, isActive } = req.body || {};
   const now = new Date().toISOString();
 
-  db.prepare(`
-    UPDATE users SET
+  await runSql(
+    `UPDATE users SET
       name = ?,
       customer_type = ?,
       phone = ?,
@@ -223,43 +217,43 @@ router.patch('/:id', authenticate, requireRole('owner'), (req, res) => {
       notes = ?,
       is_active = ?,
       updated_at = ?
-    WHERE id = ?
-  `).run(
-    name !== undefined ? String(name).trim() : user.name,
-    customerType !== undefined ? String(customerType).trim() : user.customer_type,
-    phone !== undefined ? String(phone).trim() : user.phone,
-    address !== undefined ? String(address).trim() : user.address,
-    notes !== undefined ? String(notes).trim() : user.notes,
-    isActive !== undefined ? (isActive ? 1 : 0) : user.is_active,
-    now,
-    id
+     WHERE id = ?`,
+    [
+      name !== undefined ? String(name).trim() : user.name,
+      customerType !== undefined ? String(customerType).trim() : user.customer_type,
+      phone !== undefined ? String(phone).trim() : user.phone,
+      address !== undefined ? String(address).trim() : user.address,
+      notes !== undefined ? String(notes).trim() : user.notes,
+      isActive !== undefined ? (isActive ? 1 : 0) : user.is_active,
+      now,
+      id,
+    ]
   );
 
-  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  const updated = await queryOne('SELECT * FROM users WHERE id = ?', [id]);
   broadcastSync('users', 'updated', { id });
   res.json({ user: sanitizeUser(updated) });
-});
+}));
 
 // POST /api/users/:id/regenerate-password (Owner only)
-router.post('/:id/regenerate-password', authenticate, requireRole('owner'), (req, res) => {
+router.post('/:id/regenerate-password', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const { originUrl } = req.body || {};
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  const user = await queryOne('SELECT * FROM users WHERE id = ?', [id]);
   if (!user) {
     return res.status(404).json({ error: 'User not found' });
   }
 
   const plainPassword = generateRandomPassword(8);
   const hash = bcrypt.hashSync(plainPassword, 10);
-  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1, updated_at = ? WHERE id = ?').run(
+  await runSql('UPDATE users SET password_hash = ?, must_change_password = 1, updated_at = ? WHERE id = ?', [
     hash,
     new Date().toISOString(),
-    id
-  );
+    id,
+  ]);
 
-  const shopName =
-    db.prepare("SELECT value FROM shop_settings WHERE key = 'shop_name_en'").get()?.value ||
-    'Sri Venkata Ramana Hardware and Plastic Ropes';
+  const shopRow = await queryOne("SELECT value FROM shop_settings WHERE key = 'shop_name_en'");
+  const shopName = shopRow?.value || 'Sri Venkata Ramana Hardware and Plastic Ropes';
   const shareText =
     `${shopName} - Password Reset\n` +
     `Name: ${user.name}\n` +
@@ -278,6 +272,6 @@ router.post('/:id/regenerate-password', authenticate, requireRole('owner'), (req
       shareText,
     },
   });
-});
+}));
 
 module.exports = router;

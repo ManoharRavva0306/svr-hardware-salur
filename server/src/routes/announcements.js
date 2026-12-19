@@ -1,21 +1,29 @@
 const express = require('express');
-const { db } = require('../db');
-const { authenticate, optionalAuth, requireRole } = require('../middleware/auth');
+const { queryAll, queryOne, runSql, batchSql } = require('../db');
+const { asyncHandler, authenticate, optionalAuth, requireRole } = require('../middleware/auth');
 const { makeId } = require('../utils/security');
 const { broadcastSync } = require('../services/syncHub');
 const { sendWhatsAppMessage, buildWhatsAppShareUrl } = require('../services/whatsappOtp');
 
 const router = express.Router();
 
-function attachTargets(rows) {
-  const targetStmt = db.prepare(`
-    SELECT u.id, u.user_code, u.name, u.customer_type
-    FROM announcement_targets t
-    JOIN users u ON u.id = t.user_id
-    WHERE t.announcement_id = ?
-  `);
+async function attachTargets(rows) {
+  if (!rows.length) return [];
+  const targetLists = await Promise.all(
+    rows.map((r) =>
+      r.audience_type === 'specific_users'
+        ? queryAll(
+            `SELECT u.id, u.user_code, u.name, u.customer_type
+             FROM announcement_targets t
+             JOIN users u ON u.id = t.user_id
+             WHERE t.announcement_id = ?`,
+            [r.id]
+          )
+        : Promise.resolve([])
+    )
+  );
 
-  return rows.map((r) => ({
+  return rows.map((r, idx) => ({
     id: r.id,
     titleEn: r.title_en,
     titleTe: r.title_te,
@@ -24,17 +32,17 @@ function attachTargets(rows) {
     audienceType: r.audience_type,
     priority: r.priority,
     createdAt: r.created_at,
-    targets: r.audience_type === 'specific_users' ? targetStmt.all(r.id).map((u) => ({
+    targets: targetLists[idx].map((u) => ({
       id: u.id,
       userCode: u.user_code,
       name: u.name,
       customerType: u.customer_type,
-    })) : [],
+    })),
   }));
 }
 
-// GET /api/announcements - filtered by role and User ID
-router.get('/', optionalAuth, (req, res) => {
+// GET /api/announcements
+router.get('/', optionalAuth, asyncHandler(async (req, res) => {
   const { q, audienceType } = req.query;
 
   let sql = 'SELECT * FROM announcements a WHERE 1=1';
@@ -74,12 +82,12 @@ router.get('/', optionalAuth, (req, res) => {
   }
 
   sql += ' ORDER BY a.created_at DESC';
-  const rows = db.prepare(sql).all(...params);
-  res.json({ announcements: attachTargets(rows) });
-});
+  const rows = await queryAll(sql, params);
+  res.json({ announcements: await attachTargets(rows) });
+}));
 
-// POST /api/announcements (Owner only) - Common or specific 1, 2, or more User IDs
-router.post('/', authenticate, requireRole('owner'), async (req, res) => {
+// POST /api/announcements (Owner only)
+router.post('/', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const {
     titleEn,
     titleTe,
@@ -101,9 +109,10 @@ router.post('/', authenticate, requireRole('owner'), async (req, res) => {
 
   const resolvedUserIds = new Set(Array.isArray(targetUserIds) ? targetUserIds : []);
   if (Array.isArray(targetUserCodes) && targetUserCodes.length > 0) {
-    const findUser = db.prepare('SELECT id FROM users WHERE UPPER(user_code) = ?');
     for (const code of targetUserCodes) {
-      const u = findUser.get(String(code).trim().toUpperCase());
+      const u = await queryOne('SELECT id FROM users WHERE UPPER(user_code) = ?', [
+        String(code).trim().toUpperCase(),
+      ]);
       if (u) resolvedUserIds.add(u.id);
     }
   }
@@ -115,48 +124,46 @@ router.post('/', authenticate, requireRole('owner'), async (req, res) => {
   const id = makeId('ANN');
   const now = new Date().toISOString();
 
-  db.exec('BEGIN');
-  try {
-    db.prepare(`
-      INSERT INTO announcements (id, title_en, title_te, message_en, message_te, audience_type, priority, created_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      String(titleEn).trim(),
-      String(titleTe || titleEn).trim(),
-      String(messageEn).trim(),
-      String(messageTe || messageEn).trim(),
-      validAudience,
-      priority === 'important' ? 'important' : 'normal',
-      req.user.id,
-      now
-    );
+  const statements = [
+    {
+      sql: `INSERT INTO announcements (id, title_en, title_te, message_en, message_te, audience_type, priority, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        id,
+        String(titleEn).trim(),
+        String(titleTe || titleEn).trim(),
+        String(messageEn).trim(),
+        String(messageTe || messageEn).trim(),
+        validAudience,
+        priority === 'important' ? 'important' : 'normal',
+        req.user.id,
+        now,
+      ],
+    },
+  ];
 
-    if (validAudience === 'specific_users') {
-      const insertTarget = db.prepare('INSERT OR IGNORE INTO announcement_targets (announcement_id, user_id) VALUES (?, ?)');
-      for (const uid of resolvedUserIds) {
-        insertTarget.run(id, uid);
-      }
+  if (validAudience === 'specific_users') {
+    for (const uid of resolvedUserIds) {
+      statements.push({
+        sql: 'INSERT OR IGNORE INTO announcement_targets (announcement_id, user_id) VALUES (?, ?)',
+        args: [id, uid],
+      });
     }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
   }
 
-  const created = db.prepare('SELECT * FROM announcements WHERE id = ?').get(id);
-  const formatted = attachTargets([created])[0];
+  await batchSql(statements);
 
-  const shopName =
-    db.prepare("SELECT value FROM shop_settings WHERE key = 'shop_name_en'").get()?.value ||
-    'Sri Venkata Ramana Hardware & Plastic Ropes';
+  const created = await queryOne('SELECT * FROM announcements WHERE id = ?', [id]);
+  const [formatted] = await attachTargets([created]);
+
+  const shopRow = await queryOne("SELECT value FROM shop_settings WHERE key = 'shop_name_en'");
+  const shopName = shopRow?.value || 'Sri Venkata Ramana Hardware & Plastic Ropes';
   const waText = `[${shopName}]\n*${formatted.titleEn}*\n${formatted.messageEn}`;
 
   const whatsappUpdates = [];
   if (validAudience === 'specific_users') {
-    const getPhone = db.prepare('SELECT id, user_code, name, phone FROM users WHERE id = ?');
     for (const uid of resolvedUserIds) {
-      const targetUser = getPhone.get(uid);
+      const targetUser = await queryOne('SELECT id, user_code, name, phone FROM users WHERE id = ?', [uid]);
       if (targetUser) {
         const resWa = await sendWhatsAppMessage({
           phone: targetUser.phone,
@@ -183,13 +190,13 @@ router.post('/', authenticate, requireRole('owner'), async (req, res) => {
 
   broadcastSync('announcements', 'created', { id });
   res.status(201).json({ announcement: formatted, whatsappUpdates });
-});
+}));
 
 // DELETE /api/announcements/:id (Owner only)
-router.delete('/:id', authenticate, requireRole('owner'), (req, res) => {
-  db.prepare('DELETE FROM announcements WHERE id = ?').run(req.params.id);
+router.delete('/:id', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
+  await runSql('DELETE FROM announcements WHERE id = ?', [req.params.id]);
   broadcastSync('announcements', 'deleted', { id: req.params.id });
   res.json({ deleted: true });
-});
+}));
 
 module.exports = router;

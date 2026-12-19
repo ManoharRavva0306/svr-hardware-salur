@@ -1,22 +1,26 @@
 const express = require('express');
-const { db } = require('../db');
-const { authenticate, requireRole } = require('../middleware/auth');
+const { queryAll, queryOne, runSql, batchSql } = require('../db');
+const { asyncHandler, authenticate, requireRole } = require('../middleware/auth');
 const { makeId } = require('../utils/security');
 const { broadcastSync } = require('../services/syncHub');
 const { sendWhatsAppMessage } = require('../services/whatsappOtp');
 
-function getCustomerBalance(customerId) {
-  const row = db
-    .prepare('SELECT COALESCE(SUM(credit_added), 0) AS bal FROM bills WHERE customer_id = ?')
-    .get(customerId);
+const router = express.Router();
+
+// STRICT SECURITY RULE: Staff can NEVER access any billing or credit endpoints!
+router.use(authenticate, requireRole('owner', 'customer'));
+
+async function getCustomerBalance(customerId) {
+  const row = await queryOne('SELECT COALESCE(SUM(credit_added), 0) AS bal FROM bills WHERE customer_id = ?', [
+    customerId,
+  ]);
   return Number(row?.bal || 0);
 }
 
 async function notifyCustomerBillWhatsApp(customer, bill) {
-  const shopName =
-    db.prepare("SELECT value FROM shop_settings WHERE key = 'shop_name_en'").get()?.value ||
-    'Sri Venkata Ramana Hardware & Plastic Ropes';
-  const netBalance = getCustomerBalance(customer.id);
+  const shopRow = await queryOne("SELECT value FROM shop_settings WHERE key = 'shop_name_en'");
+  const shopName = shopRow?.value || 'Sri Venkata Ramana Hardware & Plastic Ropes';
+  const netBalance = await getCustomerBalance(customer.id);
   const typeLabel =
     bill.billType === 'payment'
       ? 'Payment Received'
@@ -36,17 +40,10 @@ async function notifyCustomerBillWhatsApp(customer, bill) {
   return { ...result, message, netBalance };
 }
 
-const router = express.Router();
-
-// STRICT SECURITY RULE: Staff can NEVER access any billing or credit endpoints!
-router.use(authenticate, requireRole('owner', 'customer'));
-
-function generateNextBillNumber() {
+async function generateNextBillNumber() {
   const year = new Date().getFullYear();
   const prefix = `SVR-${year}-`;
-  const rows = db
-    .prepare('SELECT bill_number FROM bills WHERE bill_number LIKE ?')
-    .all(`${prefix}%`);
+  const rows = await queryAll('SELECT bill_number FROM bills WHERE bill_number LIKE ?', [`${prefix}%`]);
   let maxNum = 0;
   for (const r of rows) {
     const match = r.bill_number.match(/(\d+)$/);
@@ -58,22 +55,24 @@ function generateNextBillNumber() {
   return `${prefix}${String(maxNum + 1).padStart(4, '0')}`;
 }
 
-function resolveCustomer(customerId, userCode) {
+async function resolveCustomer(customerId, userCode) {
   if (customerId) {
-    return db.prepare("SELECT * FROM users WHERE id = ? AND role = 'customer'").get(customerId);
+    return queryOne("SELECT * FROM users WHERE id = ? AND role = 'customer'", [customerId]);
   }
   if (userCode) {
-    return db
-      .prepare("SELECT * FROM users WHERE UPPER(user_code) = ? AND role = 'customer'")
-      .get(String(userCode).trim().toUpperCase());
+    return queryOne("SELECT * FROM users WHERE UPPER(user_code) = ? AND role = 'customer'", [
+      String(userCode).trim().toUpperCase(),
+    ]);
   }
   return null;
 }
 
-function attachBillItems(bills) {
+async function attachBillItems(bills) {
   if (!bills.length) return [];
-  const itemStmt = db.prepare('SELECT * FROM bill_items WHERE bill_id = ?');
-  return bills.map((b) => ({
+  const itemRows = await Promise.all(
+    bills.map((b) => queryAll('SELECT * FROM bill_items WHERE bill_id = ?', [b.id]))
+  );
+  return bills.map((b, idx) => ({
     id: b.id,
     billNumber: b.bill_number,
     customerId: b.customer_id,
@@ -90,7 +89,7 @@ function attachBillItems(bills) {
     description: b.description,
     billDate: b.bill_date,
     createdAt: b.created_at,
-    items: itemStmt.all(b.id).map((it) => ({
+    items: itemRows[idx].map((it) => ({
       id: it.id,
       productId: it.product_id,
       productName: it.product_name,
@@ -106,8 +105,8 @@ function attachBillItems(bills) {
   }));
 }
 
-// GET /api/bills - Owner gets filtered shop bills; Customer strictly gets only their own bills
-router.get('/', (req, res) => {
+// GET /api/bills
+router.get('/', asyncHandler(async (req, res) => {
   const { customerId, userCode, customerType, billType, q, fromDate, toDate } = req.query;
 
   let sql = `
@@ -164,8 +163,8 @@ router.get('/', (req, res) => {
   }
 
   sql += ' ORDER BY b.bill_date DESC, b.created_at DESC';
-  const rows = db.prepare(sql).all(...params);
-  const bills = attachBillItems(rows);
+  const rows = await queryAll(sql, params);
+  const bills = await attachBillItems(rows);
 
   const summary = bills.reduce(
     (acc, b) => {
@@ -178,32 +177,31 @@ router.get('/', (req, res) => {
   );
 
   res.json({ bills, summary });
-});
+}));
 
 // GET /api/bills/:id
-router.get('/:id', (req, res) => {
-  const row = db
-    .prepare(`
-      SELECT b.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone, u.address AS customer_address
-      FROM bills b
-      JOIN users u ON u.id = b.customer_id
-      WHERE b.id = ?
-    `)
-    .get(req.params.id);
+router.get('/:id', asyncHandler(async (req, res) => {
+  const row = await queryOne(
+    `SELECT b.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone, u.address AS customer_address
+     FROM bills b
+     JOIN users u ON u.id = b.customer_id
+     WHERE b.id = ?`,
+    [req.params.id]
+  );
 
   if (!row) return res.status(404).json({ error: 'Bill not found' });
   if (req.user.role === 'customer' && row.customer_id !== req.user.id) {
     return res.status(403).json({ error: 'Access denied' });
   }
-  const [bill] = attachBillItems([row]);
+  const [bill] = await attachBillItems([row]);
   bill.customerAddress = row.customer_address;
   res.json({ bill });
-});
+}));
 
-// POST /api/bills/manual-credit (Owner only) - Daily credit entry by User ID
-router.post('/manual-credit', requireRole('owner'), async (req, res) => {
+// POST /api/bills/manual-credit
+router.post('/manual-credit', requireRole('owner'), asyncHandler(async (req, res) => {
   const { customerId, userCode, amount, personWhoTook, description, billDate } = req.body || {};
-  const customer = resolveCustomer(customerId, userCode);
+  const customer = await resolveCustomer(customerId, userCode);
   if (!customer) {
     return res.status(404).json({ error: 'Customer User ID not found' });
   }
@@ -217,43 +215,43 @@ router.post('/manual-credit', requireRole('owner'), async (req, res) => {
   }
 
   const id = makeId('BILL');
-  const billNumber = generateNextBillNumber();
+  const billNumber = await generateNextBillNumber();
   const now = new Date().toISOString();
   const finalDate = billDate ? String(billDate) : now;
 
-  db.prepare(`
-    INSERT INTO bills (id, bill_number, customer_id, bill_type, total_amount, paid_amount, credit_added, payment_mode, person_who_took, description, bill_date, created_by, created_at)
-    VALUES (?, ?, ?, 'manual_credit', ?, 0, ?, 'credit', ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    billNumber,
-    customer.id,
-    totalAmount,
-    totalAmount,
-    String(personWhoTook).trim(),
-    String(description || '').trim(),
-    finalDate,
-    req.user.id,
-    now
+  await runSql(
+    `INSERT INTO bills (id, bill_number, customer_id, bill_type, total_amount, paid_amount, credit_added, payment_mode, person_who_took, description, bill_date, created_by, created_at)
+     VALUES (?, ?, ?, 'manual_credit', ?, 0, ?, 'credit', ?, ?, ?, ?, ?)`,
+    [
+      id,
+      billNumber,
+      customer.id,
+      totalAmount,
+      totalAmount,
+      String(personWhoTook).trim(),
+      String(description || '').trim(),
+      finalDate,
+      req.user.id,
+      now,
+    ]
   );
 
-  const created = db
-    .prepare(`
-      SELECT b.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone
-      FROM bills b JOIN users u ON u.id = b.customer_id
-      WHERE b.id = ?
-    `)
-    .get(id);
+  const created = await queryOne(
+    `SELECT b.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone
+     FROM bills b JOIN users u ON u.id = b.customer_id
+     WHERE b.id = ?`,
+    [id]
+  );
 
-  const formattedBill = attachBillItems([created])[0];
+  const [formattedBill] = await attachBillItems([created]);
   const whatsappUpdate = await notifyCustomerBillWhatsApp(customer, formattedBill);
 
   broadcastSync('bills', 'created', { id, customerId: customer.id });
   res.status(201).json({ bill: formattedBill, whatsappUpdate });
-});
+}));
 
-// POST /api/bills/auto-bill (Owner only) - Digital itemized billing & saving
-router.post('/auto-bill', requireRole('owner'), async (req, res) => {
+// POST /api/bills/auto-bill
+router.post('/auto-bill', requireRole('owner'), asyncHandler(async (req, res) => {
   const {
     customerId,
     userCode,
@@ -265,7 +263,7 @@ router.post('/auto-bill', requireRole('owner'), async (req, res) => {
     billDate,
   } = req.body || {};
 
-  const customer = resolveCustomer(customerId, userCode);
+  const customer = await resolveCustomer(customerId, userCode);
   if (!customer) {
     return res.status(404).json({ error: 'Customer User ID not found' });
   }
@@ -311,47 +309,42 @@ router.post('/auto-bill', requireRole('owner'), async (req, res) => {
   }
 
   let finalPaid = 0;
-  let finalMode = ['credit', 'cash', 'upi', 'partial'].includes(paymentMode) ? paymentMode : 'credit';
+  const finalMode = ['credit', 'cash', 'upi', 'partial'].includes(paymentMode) ? paymentMode : 'credit';
   if (finalMode === 'cash' || finalMode === 'upi') {
     finalPaid = computedTotal;
   } else if (finalMode === 'partial') {
     finalPaid = Math.min(computedTotal, Math.max(0, Number(paidAmount || 0)));
-  } else {
-    finalPaid = 0;
   }
   const creditAdded = Number((computedTotal - finalPaid).toFixed(2));
 
   const billId = makeId('BILL');
-  const billNumber = generateNextBillNumber();
+  const billNumber = await generateNextBillNumber();
   const now = new Date().toISOString();
   const finalDate = billDate ? String(billDate) : now;
 
-  db.exec('BEGIN');
-  try {
-    db.prepare(`
-      INSERT INTO bills (id, bill_number, customer_id, bill_type, total_amount, paid_amount, credit_added, payment_mode, person_who_took, description, bill_date, created_by, created_at)
-      VALUES (?, ?, ?, 'auto_bill', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      billId,
-      billNumber,
-      customer.id,
-      computedTotal,
-      finalPaid,
-      creditAdded,
-      finalMode,
-      String(personWhoTook || customer.name).trim(),
-      String(description || '').trim(),
-      finalDate,
-      req.user.id,
-      now
-    );
-
-    const insertItem = db.prepare(`
-      INSERT INTO bill_items (id, bill_id, product_id, product_name, category_name, variant_label, weight_kg, quantity, unit_price, per_kg_price, line_total, pricing_note)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const item of preparedItems) {
-      insertItem.run(
+  const statements = [
+    {
+      sql: `INSERT INTO bills (id, bill_number, customer_id, bill_type, total_amount, paid_amount, credit_added, payment_mode, person_who_took, description, bill_date, created_by, created_at)
+            VALUES (?, ?, ?, 'auto_bill', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        billId,
+        billNumber,
+        customer.id,
+        computedTotal,
+        finalPaid,
+        creditAdded,
+        finalMode,
+        String(personWhoTook || customer.name).trim(),
+        String(description || '').trim(),
+        finalDate,
+        req.user.id,
+        now,
+      ],
+    },
+    ...preparedItems.map((item) => ({
+      sql: `INSERT INTO bill_items (id, bill_id, product_id, product_name, category_name, variant_label, weight_kg, quantity, unit_price, per_kg_price, line_total, pricing_note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
         item.id,
         billId,
         item.productId,
@@ -363,34 +356,31 @@ router.post('/auto-bill', requireRole('owner'), async (req, res) => {
         item.unitPrice,
         item.perKgPrice,
         item.lineTotal,
-        item.pricingNote
-      );
-    }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+        item.pricingNote,
+      ],
+    })),
+  ];
 
-  const created = db
-    .prepare(`
-      SELECT b.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone
-      FROM bills b JOIN users u ON u.id = b.customer_id
-      WHERE b.id = ?
-    `)
-    .get(billId);
+  await batchSql(statements);
 
-  const formattedBill = attachBillItems([created])[0];
+  const created = await queryOne(
+    `SELECT b.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone
+     FROM bills b JOIN users u ON u.id = b.customer_id
+     WHERE b.id = ?`,
+    [billId]
+  );
+
+  const [formattedBill] = await attachBillItems([created]);
   const whatsappUpdate = await notifyCustomerBillWhatsApp(customer, formattedBill);
 
   broadcastSync('bills', 'created', { id: billId, customerId: customer.id });
   res.status(201).json({ bill: formattedBill, whatsappUpdate });
-});
+}));
 
-// POST /api/bills/payment (Owner only) - Settle/reduce customer credit balance
-router.post('/payment', requireRole('owner'), async (req, res) => {
+// POST /api/bills/payment
+router.post('/payment', requireRole('owner'), asyncHandler(async (req, res) => {
   const { customerId, userCode, amount, paymentMode = 'cash', personWhoTook, description, billDate } = req.body || {};
-  const customer = resolveCustomer(customerId, userCode);
+  const customer = await resolveCustomer(customerId, userCode);
   if (!customer) {
     return res.status(404).json({ error: 'Customer User ID not found' });
   }
@@ -400,50 +390,50 @@ router.post('/payment', requireRole('owner'), async (req, res) => {
   }
 
   const id = makeId('BILL');
-  const billNumber = generateNextBillNumber();
+  const billNumber = await generateNextBillNumber();
   const now = new Date().toISOString();
   const mode = ['cash', 'upi'].includes(paymentMode) ? paymentMode : 'cash';
 
-  db.prepare(`
-    INSERT INTO bills (id, bill_number, customer_id, bill_type, total_amount, paid_amount, credit_added, payment_mode, person_who_took, description, bill_date, created_by, created_at)
-    VALUES (?, ?, ?, 'payment', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    billNumber,
-    customer.id,
-    paid,
-    paid,
-    -paid,
-    mode,
-    String(personWhoTook || customer.name).trim(),
-    String(description || 'Credit balance payment received').trim(),
-    billDate ? String(billDate) : now,
-    req.user.id,
-    now
+  await runSql(
+    `INSERT INTO bills (id, bill_number, customer_id, bill_type, total_amount, paid_amount, credit_added, payment_mode, person_who_took, description, bill_date, created_by, created_at)
+     VALUES (?, ?, ?, 'payment', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      billNumber,
+      customer.id,
+      paid,
+      paid,
+      -paid,
+      mode,
+      String(personWhoTook || customer.name).trim(),
+      String(description || 'Credit balance payment received').trim(),
+      billDate ? String(billDate) : now,
+      req.user.id,
+      now,
+    ]
   );
 
-  const created = db
-    .prepare(`
-      SELECT b.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone
-      FROM bills b JOIN users u ON u.id = b.customer_id
-      WHERE b.id = ?
-    `)
-    .get(id);
+  const created = await queryOne(
+    `SELECT b.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone
+     FROM bills b JOIN users u ON u.id = b.customer_id
+     WHERE b.id = ?`,
+    [id]
+  );
 
-  const formattedBill = attachBillItems([created])[0];
+  const [formattedBill] = await attachBillItems([created]);
   const whatsappUpdate = await notifyCustomerBillWhatsApp(customer, formattedBill);
 
   broadcastSync('bills', 'payment_recorded', { id, customerId: customer.id });
   res.status(201).json({ bill: formattedBill, whatsappUpdate });
-});
+}));
 
-// DELETE /api/bills/:id (Owner only)
-router.delete('/:id', requireRole('owner'), (req, res) => {
-  const existing = db.prepare('SELECT id, customer_id FROM bills WHERE id = ?').get(req.params.id);
+// DELETE /api/bills/:id
+router.delete('/:id', requireRole('owner'), asyncHandler(async (req, res) => {
+  const existing = await queryOne('SELECT id, customer_id FROM bills WHERE id = ?', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'Bill not found' });
-  db.prepare('DELETE FROM bills WHERE id = ?').run(existing.id);
+  await runSql('DELETE FROM bills WHERE id = ?', [existing.id]);
   broadcastSync('bills', 'deleted', { id: existing.id, customerId: existing.customer_id });
   res.json({ deleted: true });
-});
+}));
 
 module.exports = router;

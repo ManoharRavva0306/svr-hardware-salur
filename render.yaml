@@ -2,26 +2,22 @@ services:
   - type: web
     name: svr-hardware-salur
     runtime: node
-    plan: starter
+    plan: free
     buildCommand: npm --prefix web install && npm --prefix web run build && npm --prefix server install --omit=dev
     startCommand: node --no-warnings server/src/index.js
     healthCheckPath: /api/health
-    disk:
-      name: svr-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: 4000
-      - key: SVR_DB_PATH
-        value: /data/svr_hardware.sqlite
-      - key: SVR_UPLOADS_DIR
-        value: /data/uploads
       - key: OTP_DEV_PREVIEW
         value: "false"
       - key: WHATSAPP_PROVIDER
         value: owner_relay
       - key: JWT_SECRET
         generateValue: true
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false

@@ -1,32 +1,17 @@
 const express = require('express');
 const path = require('path');
-const fs = require('fs');
 const multer = require('multer');
-const { db } = require('../db');
-const { authenticate, requireRole } = require('../middleware/auth');
+const { queryAll, queryOne, runSql, batchSql } = require('../db');
+const { asyncHandler, authenticate, requireRole } = require('../middleware/auth');
 const { makeId } = require('../utils/security');
 const { broadcastSync } = require('../services/syncHub');
 const { sendWhatsAppMessage } = require('../services/whatsappOtp');
 
 const router = express.Router();
 
-const UPLOAD_DIR = process.env.SVR_UPLOADS_DIR || path.join(__dirname, '..', '..', 'uploads');
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-}
-
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '.jpg') || '.jpg';
-    const safeExt = ext.replace(/[^a-zA-Z0-9.]/g, '').slice(0, 8) || '.jpg';
-    cb(null, `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${safeExt}`);
-  },
-});
-
 const upload = multer({
-  storage,
-  limits: { fileSize: 10 * 1024 * 1024, files: 5 },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 5 },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype && file.mimetype.startsWith('image/')) {
       cb(null, true);
@@ -36,8 +21,8 @@ const upload = multer({
   },
 });
 
-function generateNextRequestCode() {
-  const rows = db.prepare("SELECT request_code FROM product_requests WHERE request_code LIKE 'REQ-%'").all();
+async function generateNextRequestCode() {
+  const rows = await queryAll("SELECT request_code FROM product_requests WHERE request_code LIKE 'REQ-%'");
   let maxNum = 1000;
   for (const r of rows) {
     const m = r.request_code.match(/(\d+)$/);
@@ -82,20 +67,41 @@ function formatRequest(row) {
   };
 }
 
-// POST /api/requests/upload - upload product images from device gallery or live camera
-router.post('/upload', authenticate, (req, res) => {
-  upload.array('images', 5)(req, res, (err) => {
+// POST /api/requests/upload - saves photos persistently inside DB so Render free tier never loses them
+router.post('/upload', authenticate, (req, res, next) => {
+  upload.array('images', 5)(req, res, async (err) => {
     if (err) {
       return res.status(400).json({ error: err.message || 'Image upload failed' });
     }
-    const files = req.files || [];
-    const urls = files.map((f) => `/uploads/${f.filename}`);
-    res.json({ urls });
+    try {
+      const files = req.files || [];
+      if (files.length === 0) return res.json({ urls: [] });
+
+      const now = new Date().toISOString();
+      const urls = [];
+      const statements = [];
+
+      for (const f of files) {
+        const ext = path.extname(f.originalname || '.jpg') || '.jpg';
+        const safeExt = ext.replace(/[^a-zA-Z0-9.]/g, '').slice(0, 8) || '.jpg';
+        const filename = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${safeExt}`;
+        statements.push({
+          sql: 'INSERT INTO uploaded_files (filename, mime_type, data_base64, created_at) VALUES (?, ?, ?, ?)',
+          args: [filename, f.mimetype || 'image/jpeg', f.buffer.toString('base64'), now],
+        });
+        urls.push(`/uploads/${filename}`);
+      }
+
+      await batchSql(statements);
+      res.json({ urls });
+    } catch (e) {
+      next(e);
+    }
   });
 });
 
-// GET /api/requests - Customer sees their own; Owner & Staff see all (NO billing/pricing info)
-router.get('/', authenticate, (req, res) => {
+// GET /api/requests
+router.get('/', authenticate, asyncHandler(async (req, res) => {
   const { status, q, customerType } = req.query;
 
   let sql = `
@@ -142,12 +148,12 @@ router.get('/', authenticate, (req, res) => {
   }
 
   sql += ' ORDER BY r.updated_at DESC, r.created_at DESC';
-  const rows = db.prepare(sql).all(...params);
+  const rows = await queryAll(sql, params);
   res.json({ requests: rows.map(formatRequest) });
-});
+}));
 
-// POST /api/requests - Customer (or Owner on behalf of a customer) places product request
-router.post('/', authenticate, (req, res) => {
+// POST /api/requests
+router.post('/', authenticate, asyncHandler(async (req, res) => {
   const {
     customerId,
     userCode,
@@ -167,9 +173,10 @@ router.post('/', authenticate, (req, res) => {
     if (customerId) {
       targetCustomerId = customerId;
     } else if (userCode) {
-      const cust = db
-        .prepare("SELECT id FROM users WHERE UPPER(user_code) = ? AND role = 'customer'")
-        .get(String(userCode).trim().toUpperCase());
+      const cust = await queryOne(
+        "SELECT id FROM users WHERE UPPER(user_code) = ? AND role = 'customer'",
+        [String(userCode).trim().toUpperCase()]
+      );
       if (!cust) return res.status(404).json({ error: 'Customer User ID not found' });
       targetCustomerId = cust.id;
     } else {
@@ -185,57 +192,57 @@ router.post('/', authenticate, (req, res) => {
 
   let resolvedCatName = String(categoryName || '').trim();
   if (categoryId) {
-    const cat = db.prepare('SELECT name_en FROM categories WHERE id = ?').get(categoryId);
+    const cat = await queryOne('SELECT name_en FROM categories WHERE id = ?', [categoryId]);
     if (cat && !resolvedCatName) resolvedCatName = cat.name_en;
   }
   if (!resolvedCatName) resolvedCatName = 'Other / Custom';
 
   const id = makeId('REQ');
-  const requestCode = generateNextRequestCode();
+  const requestCode = await generateNextRequestCode();
   const now = new Date().toISOString();
 
-  db.prepare(`
-    INSERT INTO product_requests (
+  await runSql(
+    `INSERT INTO product_requests (
       id, request_code, customer_id, category_id, category_name, product_id, product_name,
       variant_or_spec, quantity, needed_by_date, notes, image_urls_json, status,
       expected_arrival_date, transport_details, updated_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ordered', '', '', ?, ?, ?)
-  `).run(
-    id,
-    requestCode,
-    targetCustomerId,
-    categoryId || null,
-    resolvedCatName,
-    productId || null,
-    finalProductName || 'Photo Product Request',
-    String(variantOrSpec || '').trim(),
-    finalQty || '1',
-    String(neededByDate || '').trim(),
-    String(notes || '').trim(),
-    JSON.stringify(Array.isArray(imageUrls) ? imageUrls : []),
-    req.user.id,
-    now,
-    now
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ordered', '', '', ?, ?, ?)`,
+    [
+      id,
+      requestCode,
+      targetCustomerId,
+      categoryId || null,
+      resolvedCatName,
+      productId || null,
+      finalProductName || 'Photo Product Request',
+      String(variantOrSpec || '').trim(),
+      finalQty || '1',
+      String(neededByDate || '').trim(),
+      String(notes || '').trim(),
+      JSON.stringify(Array.isArray(imageUrls) ? imageUrls : []),
+      req.user.id,
+      now,
+      now,
+    ]
   );
 
-  const created = db
-    .prepare(`
-      SELECT r.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone, ub.name AS updated_by_name
-      FROM product_requests r
-      JOIN users u ON u.id = r.customer_id
-      LEFT JOIN users ub ON ub.id = r.updated_by
-      WHERE r.id = ?
-    `)
-    .get(id);
+  const created = await queryOne(
+    `SELECT r.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone, ub.name AS updated_by_name
+     FROM product_requests r
+     JOIN users u ON u.id = r.customer_id
+     LEFT JOIN users ub ON ub.id = r.updated_by
+     WHERE r.id = ?`,
+    [id]
+  );
 
   broadcastSync('orders', 'created', { id, customerId: targetCustomerId });
   res.status(201).json({ request: formatRequest(created) });
-});
+}));
 
-// PATCH /api/requests/:id/status - Owner or Staff updates status, arrival date, transport details
-router.patch('/:id/status', authenticate, requireRole('owner', 'staff'), async (req, res) => {
+// PATCH /api/requests/:id/status
+router.patch('/:id/status', authenticate, requireRole('owner', 'staff'), asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const existing = db.prepare('SELECT * FROM product_requests WHERE id = ?').get(id);
+  const existing = await queryOne('SELECT * FROM product_requests WHERE id = ?', [id]);
   if (!existing) return res.status(404).json({ error: 'Order request not found' });
 
   const { status, expectedArrivalDate, transportDetails, notes } = req.body || {};
@@ -254,26 +261,21 @@ router.patch('/:id/status', authenticate, requireRole('owner', 'staff'), async (
   const nextNotes = notes !== undefined ? String(notes).trim() : existing.notes;
   const now = new Date().toISOString();
 
-  db.prepare(`
-    UPDATE product_requests SET
-      status = ?,
-      expected_arrival_date = ?,
-      transport_details = ?,
-      notes = ?,
-      updated_by = ?,
-      updated_at = ?
-    WHERE id = ?
-  `).run(nextStatus, nextArrival, nextTransport, nextNotes, req.user.id, now, id);
+  await runSql(
+    `UPDATE product_requests SET
+      status = ?, expected_arrival_date = ?, transport_details = ?, notes = ?, updated_by = ?, updated_at = ?
+     WHERE id = ?`,
+    [nextStatus, nextArrival, nextTransport, nextNotes, req.user.id, now, id]
+  );
 
-  const updated = db
-    .prepare(`
-      SELECT r.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone, ub.name AS updated_by_name
-      FROM product_requests r
-      JOIN users u ON u.id = r.customer_id
-      LEFT JOIN users ub ON ub.id = r.updated_by
-      WHERE r.id = ?
-    `)
-    .get(id);
+  const updated = await queryOne(
+    `SELECT r.*, u.user_code AS customer_code, u.name AS customer_name, u.customer_type, u.phone AS customer_phone, ub.name AS updated_by_name
+     FROM product_requests r
+     JOIN users u ON u.id = r.customer_id
+     LEFT JOIN users ub ON ub.id = r.updated_by
+     WHERE r.id = ?`,
+    [id]
+  );
 
   const statusTextMap = {
     ordered: 'Ordered',
@@ -281,9 +283,8 @@ router.patch('/:id/status', authenticate, requireRole('owner', 'staff'), async (
     received: 'Received (In Shop)',
     dispatched: 'Dispatched',
   };
-  const shopName =
-    db.prepare("SELECT value FROM shop_settings WHERE key = 'shop_name_en'").get()?.value ||
-    'Sri Venkata Ramana Hardware & Plastic Ropes';
+  const shopRow = await queryOne("SELECT value FROM shop_settings WHERE key = 'shop_name_en'");
+  const shopName = shopRow?.value || 'Sri Venkata Ramana Hardware & Plastic Ropes';
   const waMsg =
     `[${shopName}]\n` +
     `Hello ${updated.customer_name} (${updated.customer_code}),\n` +
@@ -303,6 +304,6 @@ router.patch('/:id/status', authenticate, requireRole('owner', 'staff'), async (
     request: formatRequest(updated),
     whatsappUpdate: { ...whatsappUpdate, message: waMsg },
   });
-});
+}));
 
 module.exports = router;

@@ -1,6 +1,6 @@
 const express = require('express');
-const { db } = require('../db');
-const { authenticate, optionalAuth, requireRole } = require('../middleware/auth');
+const { queryAll, queryOne, runSql } = require('../db');
+const { asyncHandler, authenticate, optionalAuth, requireRole } = require('../middleware/auth');
 const { makeId } = require('../utils/security');
 const { broadcastSync } = require('../services/syncHub');
 
@@ -23,7 +23,7 @@ function formatCategory(row) {
     icon: row.icon,
     pricingMode: row.pricing_mode,
     fieldSchema,
-    sortOrder: row.sort_order,
+    sortOrder: Number(row.sort_order || 0),
   };
 }
 
@@ -41,7 +41,6 @@ function formatProduct(row, hidePricing = false) {
     specs = {};
   }
 
-  // Staff role must NOT see pricing/billing amounts
   const safeVariants = hidePricing
     ? variants.map((v) => ({ label: v.label, weightKg: v.weightKg, stock: v.stock }))
     : variants;
@@ -73,18 +72,18 @@ function formatProduct(row, hidePricing = false) {
 }
 
 // GET /api/catalog/public - storefront showcase & catalog
-router.get('/public', optionalAuth, (req, res) => {
+router.get('/public', optionalAuth, asyncHandler(async (req, res) => {
   const hidePricing = req.user?.role === 'staff';
   const { categoryId, q, featured } = req.query;
 
-  const settingsRows = db.prepare('SELECT key, value FROM shop_settings').all();
+  const [settingsRows, catRows] = await Promise.all([
+    queryAll('SELECT key, value FROM shop_settings'),
+    queryAll('SELECT * FROM categories ORDER BY sort_order ASC, name_en ASC'),
+  ]);
+
   const settings = {};
   for (const r of settingsRows) settings[r.key] = r.value;
-
-  const categories = db
-    .prepare('SELECT * FROM categories ORDER BY sort_order ASC, name_en ASC')
-    .all()
-    .map(formatCategory);
+  const categories = catRows.map(formatCategory);
 
   let sql = `
     SELECT p.*, c.name_en AS category_name_en, c.name_te AS category_name_te
@@ -118,13 +117,14 @@ router.get('/public', optionalAuth, (req, res) => {
   }
 
   sql += ' ORDER BY p.is_featured DESC, p.created_at DESC';
-  const products = db.prepare(sql).all(...params).map((p) => formatProduct(p, hidePricing));
+  const prodRows = await queryAll(sql, params);
+  const products = prodRows.map((p) => formatProduct(p, hidePricing));
 
   res.json({ settings, categories, products });
-});
+}));
 
 // POST /api/catalog/categories (Owner only)
-router.post('/categories', authenticate, requireRole('owner'), (req, res) => {
+router.post('/categories', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { nameEn, nameTe, descriptionEn, descriptionTe, icon, pricingMode, fieldSchema } = req.body || {};
   if (!nameEn) {
     return res.status(400).json({ error: 'Category English name is required' });
@@ -134,64 +134,67 @@ router.post('/categories', authenticate, requireRole('owner'), (req, res) => {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/(^-|-$)/g, '');
-  const existing = db.prepare('SELECT id FROM categories WHERE slug = ?').get(slug);
+  const existing = await queryOne('SELECT id FROM categories WHERE slug = ?', [slug]);
   const finalSlug = existing ? `${slug}-${Date.now().toString(36).slice(-4)}` : slug;
   const id = makeId('CAT');
-  const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM categories').get().m;
+  const maxRow = await queryOne('SELECT COALESCE(MAX(sort_order), 0) AS m FROM categories');
+  const maxOrder = Number(maxRow?.m || 0);
 
-  db.prepare(`
-    INSERT INTO categories (id, slug, name_en, name_te, description_en, description_te, icon, pricing_mode, field_schema_json, sort_order, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    finalSlug,
-    String(nameEn).trim(),
-    String(nameTe || nameEn).trim(),
-    String(descriptionEn || '').trim(),
-    String(descriptionTe || '').trim(),
-    String(icon || 'Package'),
-    ['weight_kg', 'unit_and_kg', 'size_variants', 'unit'].includes(pricingMode) ? pricingMode : 'unit',
-    JSON.stringify(fieldSchema || {}),
-    maxOrder + 1,
-    new Date().toISOString()
+  await runSql(
+    `INSERT INTO categories (id, slug, name_en, name_te, description_en, description_te, icon, pricing_mode, field_schema_json, sort_order, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      finalSlug,
+      String(nameEn).trim(),
+      String(nameTe || nameEn).trim(),
+      String(descriptionEn || '').trim(),
+      String(descriptionTe || '').trim(),
+      String(icon || 'Package'),
+      ['weight_kg', 'unit_and_kg', 'size_variants', 'unit'].includes(pricingMode) ? pricingMode : 'unit',
+      JSON.stringify(fieldSchema || {}),
+      maxOrder + 1,
+      new Date().toISOString(),
+    ]
   );
 
-  const created = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+  const created = await queryOne('SELECT * FROM categories WHERE id = ?', [id]);
   broadcastSync('catalog', 'category_created', { id });
   res.status(201).json({ category: formatCategory(created) });
-});
+}));
 
 // PATCH /api/catalog/categories/:id (Owner only)
-router.patch('/categories/:id', authenticate, requireRole('owner'), (req, res) => {
+router.patch('/categories/:id', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const existing = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+  const existing = await queryOne('SELECT * FROM categories WHERE id = ?', [id]);
   if (!existing) return res.status(404).json({ error: 'Category not found' });
 
   const { nameEn, nameTe, descriptionEn, descriptionTe, icon, pricingMode, fieldSchema } = req.body || {};
-  db.prepare(`
-    UPDATE categories SET
+  await runSql(
+    `UPDATE categories SET
       name_en = ?, name_te = ?, description_en = ?, description_te = ?, icon = ?, pricing_mode = ?, field_schema_json = ?
-    WHERE id = ?
-  `).run(
-    nameEn !== undefined ? String(nameEn).trim() : existing.name_en,
-    nameTe !== undefined ? String(nameTe).trim() : existing.name_te,
-    descriptionEn !== undefined ? String(descriptionEn).trim() : existing.description_en,
-    descriptionTe !== undefined ? String(descriptionTe).trim() : existing.description_te,
-    icon !== undefined ? String(icon) : existing.icon,
-    pricingMode && ['weight_kg', 'unit_and_kg', 'size_variants', 'unit'].includes(pricingMode)
-      ? pricingMode
-      : existing.pricing_mode,
-    fieldSchema !== undefined ? JSON.stringify(fieldSchema) : existing.field_schema_json,
-    id
+     WHERE id = ?`,
+    [
+      nameEn !== undefined ? String(nameEn).trim() : existing.name_en,
+      nameTe !== undefined ? String(nameTe).trim() : existing.name_te,
+      descriptionEn !== undefined ? String(descriptionEn).trim() : existing.description_en,
+      descriptionTe !== undefined ? String(descriptionTe).trim() : existing.description_te,
+      icon !== undefined ? String(icon) : existing.icon,
+      pricingMode && ['weight_kg', 'unit_and_kg', 'size_variants', 'unit'].includes(pricingMode)
+        ? pricingMode
+        : existing.pricing_mode,
+      fieldSchema !== undefined ? JSON.stringify(fieldSchema) : existing.field_schema_json,
+      id,
+    ]
   );
 
-  const updated = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+  const updated = await queryOne('SELECT * FROM categories WHERE id = ?', [id]);
   broadcastSync('catalog', 'category_updated', { id });
   res.json({ category: formatCategory(updated) });
-});
+}));
 
 // POST /api/catalog/products (Owner only)
-router.post('/products', authenticate, requireRole('owner'), (req, res) => {
+router.post('/products', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const {
     categoryId,
     nameEn,
@@ -216,7 +219,7 @@ router.post('/products', authenticate, requireRole('owner'), (req, res) => {
   if (!categoryId || !nameEn) {
     return res.status(400).json({ error: 'Category and product name are required' });
   }
-  const cat = db.prepare('SELECT * FROM categories WHERE id = ?').get(categoryId);
+  const cat = await queryOne('SELECT * FROM categories WHERE id = ?', [categoryId]);
   if (!cat) return res.status(404).json({ error: 'Selected category not found' });
 
   const id = makeId('PRD');
@@ -225,138 +228,123 @@ router.post('/products', authenticate, requireRole('owner'), (req, res) => {
     ? pricingMode
     : cat.pricing_mode;
 
-  db.prepare(`
-    INSERT INTO products (
+  await runSql(
+    `INSERT INTO products (
       id, category_id, name_en, name_te, brand, sku, description_en, description_te,
       pricing_mode, unit_label, base_price, per_kg_price, default_weight_kg,
       variants_json, specs_json, image_url, is_featured, in_stock, stock_qty, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    categoryId,
-    String(nameEn).trim(),
-    String(nameTe || nameEn).trim(),
-    String(brand || '').trim(),
-    String(sku || '').trim(),
-    String(descriptionEn || '').trim(),
-    String(descriptionTe || '').trim(),
-    mode,
-    String(unitLabel || 'Piece').trim(),
-    Number(basePrice || 0),
-    Number(perKgPrice || 0),
-    Number(defaultWeightKg || 0),
-    JSON.stringify(Array.isArray(variants) ? variants : []),
-    JSON.stringify(specs && typeof specs === 'object' ? specs : {}),
-    String(imageUrl || '').trim(),
-    isFeatured ? 1 : 0,
-    inStock === false ? 0 : 1,
-    Number(stockQty || 0),
-    now,
-    now
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      categoryId,
+      String(nameEn).trim(),
+      String(nameTe || nameEn).trim(),
+      String(brand || '').trim(),
+      String(sku || '').trim(),
+      String(descriptionEn || '').trim(),
+      String(descriptionTe || '').trim(),
+      mode,
+      String(unitLabel || 'Piece').trim(),
+      Number(basePrice || 0),
+      Number(perKgPrice || 0),
+      Number(defaultWeightKg || 0),
+      JSON.stringify(Array.isArray(variants) ? variants : []),
+      JSON.stringify(specs && typeof specs === 'object' ? specs : {}),
+      String(imageUrl || '').trim(),
+      isFeatured ? 1 : 0,
+      inStock === false ? 0 : 1,
+      Number(stockQty || 0),
+      now,
+      now,
+    ]
   );
 
-  const created = db
-    .prepare(`
-      SELECT p.*, c.name_en AS category_name_en, c.name_te AS category_name_te
-      FROM products p JOIN categories c ON c.id = p.category_id
-      WHERE p.id = ?
-    `)
-    .get(id);
+  const created = await queryOne(
+    `SELECT p.*, c.name_en AS category_name_en, c.name_te AS category_name_te
+     FROM products p JOIN categories c ON c.id = p.category_id
+     WHERE p.id = ?`,
+    [id]
+  );
 
   broadcastSync('catalog', 'product_created', { id });
   res.status(201).json({ product: formatProduct(created, false) });
-});
+}));
 
 // PATCH /api/catalog/products/:id (Owner only)
-router.patch('/products/:id', authenticate, requireRole('owner'), (req, res) => {
+router.patch('/products/:id', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
+  const existing = await queryOne('SELECT * FROM products WHERE id = ?', [id]);
   if (!existing) return res.status(404).json({ error: 'Product not found' });
 
   const b = req.body || {};
   const now = new Date().toISOString();
 
-  db.prepare(`
-    UPDATE products SET
-      category_id = ?,
-      name_en = ?,
-      name_te = ?,
-      brand = ?,
-      sku = ?,
-      description_en = ?,
-      description_te = ?,
-      pricing_mode = ?,
-      unit_label = ?,
-      base_price = ?,
-      per_kg_price = ?,
-      default_weight_kg = ?,
-      variants_json = ?,
-      specs_json = ?,
-      image_url = ?,
-      is_featured = ?,
-      in_stock = ?,
-      stock_qty = ?,
-      updated_at = ?
-    WHERE id = ?
-  `).run(
-    b.categoryId !== undefined ? b.categoryId : existing.category_id,
-    b.nameEn !== undefined ? String(b.nameEn).trim() : existing.name_en,
-    b.nameTe !== undefined ? String(b.nameTe).trim() : existing.name_te,
-    b.brand !== undefined ? String(b.brand).trim() : existing.brand,
-    b.sku !== undefined ? String(b.sku).trim() : existing.sku,
-    b.descriptionEn !== undefined ? String(b.descriptionEn).trim() : existing.description_en,
-    b.descriptionTe !== undefined ? String(b.descriptionTe).trim() : existing.description_te,
-    b.pricingMode && ['weight_kg', 'unit_and_kg', 'size_variants', 'unit'].includes(b.pricingMode)
-      ? b.pricingMode
-      : existing.pricing_mode,
-    b.unitLabel !== undefined ? String(b.unitLabel).trim() : existing.unit_label,
-    b.basePrice !== undefined ? Number(b.basePrice) : existing.base_price,
-    b.perKgPrice !== undefined ? Number(b.perKgPrice) : existing.per_kg_price,
-    b.defaultWeightKg !== undefined ? Number(b.defaultWeightKg) : existing.default_weight_kg,
-    b.variants !== undefined ? JSON.stringify(b.variants) : existing.variants_json,
-    b.specs !== undefined ? JSON.stringify(b.specs) : existing.specs_json,
-    b.imageUrl !== undefined ? String(b.imageUrl).trim() : existing.image_url,
-    b.isFeatured !== undefined ? (b.isFeatured ? 1 : 0) : existing.is_featured,
-    b.inStock !== undefined ? (b.inStock ? 1 : 0) : existing.in_stock,
-    b.stockQty !== undefined ? Number(b.stockQty) : existing.stock_qty,
-    now,
-    id
+  await runSql(
+    `UPDATE products SET
+      category_id = ?, name_en = ?, name_te = ?, brand = ?, sku = ?,
+      description_en = ?, description_te = ?, pricing_mode = ?, unit_label = ?,
+      base_price = ?, per_kg_price = ?, default_weight_kg = ?,
+      variants_json = ?, specs_json = ?, image_url = ?, is_featured = ?,
+      in_stock = ?, stock_qty = ?, updated_at = ?
+     WHERE id = ?`,
+    [
+      b.categoryId !== undefined ? b.categoryId : existing.category_id,
+      b.nameEn !== undefined ? String(b.nameEn).trim() : existing.name_en,
+      b.nameTe !== undefined ? String(b.nameTe).trim() : existing.name_te,
+      b.brand !== undefined ? String(b.brand).trim() : existing.brand,
+      b.sku !== undefined ? String(b.sku).trim() : existing.sku,
+      b.descriptionEn !== undefined ? String(b.descriptionEn).trim() : existing.description_en,
+      b.descriptionTe !== undefined ? String(b.descriptionTe).trim() : existing.description_te,
+      b.pricingMode && ['weight_kg', 'unit_and_kg', 'size_variants', 'unit'].includes(b.pricingMode)
+        ? b.pricingMode
+        : existing.pricing_mode,
+      b.unitLabel !== undefined ? String(b.unitLabel).trim() : existing.unit_label,
+      b.basePrice !== undefined ? Number(b.basePrice) : existing.base_price,
+      b.perKgPrice !== undefined ? Number(b.perKgPrice) : existing.per_kg_price,
+      b.defaultWeightKg !== undefined ? Number(b.defaultWeightKg) : existing.default_weight_kg,
+      b.variants !== undefined ? JSON.stringify(b.variants) : existing.variants_json,
+      b.specs !== undefined ? JSON.stringify(b.specs) : existing.specs_json,
+      b.imageUrl !== undefined ? String(b.imageUrl).trim() : existing.image_url,
+      b.isFeatured !== undefined ? (b.isFeatured ? 1 : 0) : existing.is_featured,
+      b.inStock !== undefined ? (b.inStock ? 1 : 0) : existing.in_stock,
+      b.stockQty !== undefined ? Number(b.stockQty) : existing.stock_qty,
+      now,
+      id,
+    ]
   );
 
-  const updated = db
-    .prepare(`
-      SELECT p.*, c.name_en AS category_name_en, c.name_te AS category_name_te
-      FROM products p JOIN categories c ON c.id = p.category_id
-      WHERE p.id = ?
-    `)
-    .get(id);
+  const updated = await queryOne(
+    `SELECT p.*, c.name_en AS category_name_en, c.name_te AS category_name_te
+     FROM products p JOIN categories c ON c.id = p.category_id
+     WHERE p.id = ?`,
+    [id]
+  );
 
   broadcastSync('catalog', 'product_updated', { id });
   res.json({ product: formatProduct(updated, false) });
-});
+}));
 
 // DELETE /api/catalog/products/:id (Owner only)
-router.delete('/products/:id', authenticate, requireRole('owner'), (req, res) => {
+router.delete('/products/:id', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const { id } = req.params;
-  db.prepare('DELETE FROM products WHERE id = ?').run(id);
+  await runSql('DELETE FROM products WHERE id = ?', [id]);
   broadcastSync('catalog', 'product_deleted', { id });
   res.json({ deleted: true });
-});
+}));
 
 // PATCH /api/catalog/settings (Owner only)
-router.patch('/settings', authenticate, requireRole('owner'), (req, res) => {
+router.patch('/settings', authenticate, requireRole('owner'), asyncHandler(async (req, res) => {
   const updates = req.body || {};
-  const upsert = db.prepare('INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(updates)) {
     if (typeof v !== 'string') continue;
     if (k === 'access_mode' && !['owner_only', 'all_members'].includes(v)) continue;
-    upsert.run(k, v);
+    await runSql('INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)', [k, v]);
   }
-  const rows = db.prepare('SELECT key, value FROM shop_settings').all();
+  const rows = await queryAll('SELECT key, value FROM shop_settings');
   const settings = {};
   for (const r of rows) settings[r.key] = r.value;
   broadcastSync('catalog', 'settings_updated');
   res.json({ settings });
-});
+}));
 
 module.exports = router;
