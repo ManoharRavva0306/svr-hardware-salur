@@ -16,7 +16,8 @@
     "lucide-react": "^0.475.0",
     "qrcode.react": "^4.2.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "svr-hardware-suite": "file:.."
   },
   "devDependencies": {
     "@types/react": "^19.0.0",

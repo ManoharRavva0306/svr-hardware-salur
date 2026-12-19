@@ -3,7 +3,7 @@ services:
     name: svr-hardware-salur
     runtime: node
     plan: free
-    buildCommand: npm --prefix web install && npm --prefix web run build && npm --prefix server install --omit=dev
+    buildCommand: npm --prefix web install --include=dev && npm --prefix web run build && npm --prefix server install --omit=dev
     startCommand: node --no-warnings server/src/index.js
     healthCheckPath: /api/health
     envVars:
